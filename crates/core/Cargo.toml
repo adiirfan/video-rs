@@ -1,0 +1,10 @@
+[package]
+name = "video-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+hmac = "0.12"
+md4 = "0.10"
+md-5 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls"] }

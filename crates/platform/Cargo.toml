@@ -1,0 +1,17 @@
+[package]
+name = "video-platform"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+video-draw = { path = "../draw" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = "0.6"
+khronos-egl = { version = "6", features = ["static", "no-pkg-config"] }
+glow = "0.18"
+libc = "0.2"
+log = "0.4"
+memmap2 = "0.9"
+ab_glyph = "0.2.32"
+bytemuck = "1"

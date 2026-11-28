@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Dark Holo film-frame badge -->
+    <path
+        android:fillColor="#1A2B36"
+        android:strokeColor="#33B5E5"
+        android:strokeWidth="3.5"
+        android:pathData="M24,30 L84,30 A4,4 0 0,1 88,34 L88,74 A4,4 0 0,1 84,78 L24,78 A4,4 0 0,1 20,74 L20,34 A4,4 0 0,1 24,30 Z" />
+    <!-- Holo Blue play triangle -->
+    <path
+        android:fillColor="#33B5E5"
+        android:pathData="M45,42 L45,66 L68,54 Z" />
+    <!-- Subtle Holo Blue bottom timeline bar -->
+    <path
+        android:fillColor="#33B5E5"
+        android:pathData="M26,71 L62,71 L62,73.5 L26,73.5 Z" />
+    <path
+        android:fillColor="#445A68"
+        android:pathData="M64,71 L82,71 L82,73.5 L64,73.5 Z" />
+</vector>

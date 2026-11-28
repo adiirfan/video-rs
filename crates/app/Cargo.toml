@@ -1,0 +1,21 @@
+[package]
+name = "video-app"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "video"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+video-core = { path = "../core" }
+video-draw = { path = "../draw" }
+video-platform = { path = "../platform" }
+ab_glyph = "0.2.32"
+ndk-sys = "0.6"
+glow = "0.18"
+jni = "0.22"
+log = "0.4"
+android_logger = "0.15"
+libc = "0.2"
+rav1d = { git = "https://github.com/memorysafety/rav1d" }
