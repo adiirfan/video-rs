@@ -576,7 +576,7 @@ impl AppState {
             SettingRow::Header("ABOUT"),
             SettingRow::Item {
                 id: "about",
-                title: "Holo Video v0.3.0",
+                title: "Holo Video v0.3.1",
                 subtitle: "Pure-Rust OpenGL ES 3.0 · rav1d Hybrid GPU CDEF",
                 value: "RUST".into(),
                 active: true,
@@ -1675,7 +1675,7 @@ impl AppState {
                             self.store.resume.clear();
                             Some(format!("Cleared {n} saved resume item(s)"))
                         }
-                        "about" => Some("Holo Video v0.3.0 · Pure-Rust GPU Player".into()),
+                        "about" => Some("Holo Video v0.3.1 · Pure-Rust GPU Player".into()),
                         _ => None,
                     };
                     if let Some(m) = msg {
