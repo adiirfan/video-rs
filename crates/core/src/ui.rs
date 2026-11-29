@@ -48,6 +48,7 @@ pub enum Screen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserTab {
     Local,
+    Vault,
     Lan,
     Network,
     Settings,
@@ -87,6 +88,7 @@ pub enum GestureHud {
 #[derive(Clone, Debug)]
 pub enum AppCmd {
     PlayLocal { path: String, uri: String, title: String, resume_ms: i64 },
+    PlayVault { id: String, title: String },
     PlayUrl { url: String, title: String, resume_ms: i64, is_hls: bool },
     PlaySmb { server: SmbServer, path: String, title: String, resume_ms: i64 },
     Pause,
@@ -106,6 +108,12 @@ pub enum AppCmd {
     PromptAddSmb,
     PromptOpenUrl,
     RequestStoragePermission,
+    RequestAllFilesAccess,
+    OpenVaultTab,
+    LockVault,
+    PromptVaultChangePwd,
+    PromptLockLocalVideo { path: String, title: String },
+    PromptVaultItemMenu { id: String, title: String },
     SyncSettings,
     PersistStore,
 }
@@ -129,6 +137,13 @@ pub struct AppState {
     // Browser lists
     pub local_videos: Vec<VideoItem>,
     pub local_folder_filter: Option<String>,
+    // Shared Private Vault (.HoloVault)
+    pub vault_unlocked: bool,
+    pub vault_exists: bool,
+    pub vault_has_all_files: bool,
+    pub vault_busy: Option<String>,
+    pub vault_videos: Vec<VideoItem>,
+    pub playing_is_vault: bool,
     pub smb_active_server: Option<SmbServer>,
     pub smb_path: String,
     pub smb_entries: Vec<VideoItem>,
@@ -202,6 +217,12 @@ impl AppState {
             has_permission: true,
             local_videos: Vec::new(),
             local_folder_filter: None,
+            vault_unlocked: false,
+            vault_exists: false,
+            vault_has_all_files: false,
+            vault_busy: None,
+            vault_videos: Vec::new(),
+            playing_is_vault: false,
             smb_active_server: None,
             smb_path: "/".into(),
             smb_entries: Vec::new(),
@@ -271,6 +292,7 @@ impl AppState {
         self.screen = Screen::Player;
         self.playing_key = key;
         self.playing_title = title;
+        self.playing_is_vault = false;
         self.is_playing = false;
         self.is_buffering = true;
         self.is_live = false;
@@ -390,7 +412,7 @@ impl AppState {
             SettingRow::Header("ABOUT"),
             SettingRow::Item {
                 id: "about",
-                title: "Holo Video v0.2.1",
+                title: "Holo Video v0.3.0",
                 subtitle: "Pure-Rust OpenGL ES 3.0 · rav1d Hybrid GPU CDEF",
                 value: "RUST".into(),
                 active: true,
@@ -446,6 +468,18 @@ impl AppState {
                 let list_top = content_top + 46.0 * d;
                 let gm = self.local_grid_metrics(content_w, d);
                 let count = self.filtered_local_videos().len();
+                let rows = count.div_ceil(gm.cols);
+                let total_h = rows as f32 * (gm.card_h + gm.gap) + gm.pad;
+                let view_h = (content_bot - list_top).max(1.0);
+                (total_h - view_h).max(0.0)
+            }
+            BrowserTab::Vault => {
+                if !self.vault_unlocked {
+                    return 0.0;
+                }
+                let list_top = content_top + 36.0 * d;
+                let gm = self.local_grid_metrics(content_w, d);
+                let count = self.vault_videos.len();
                 let rows = count.div_ceil(gm.cols);
                 let total_h = rows as f32 * (gm.card_h + gm.gap) + gm.pad;
                 let view_h = (content_bot - list_top).max(1.0);
@@ -532,7 +566,10 @@ impl AppState {
             self.scroll_samples.clear();
             self.stopped_fling_on_down = false;
         }
-        if self.screen != Screen::Browser || self.tab != BrowserTab::Local || !self.has_permission {
+        let pinch_allowed = self.screen == Screen::Browser
+            && ((self.tab == BrowserTab::Local && self.has_permission)
+                || (self.tab == BrowserTab::Vault && self.vault_unlocked));
+        if !pinch_allowed {
             if phase == 2 {
                 self.pinch_active = false;
             }
@@ -699,13 +736,23 @@ impl AppState {
                 self.show_osd(now);
                 return (true, cmds);
             }
-            if self.store.settings.resume_enabled {
+            if self.store.settings.resume_enabled && !self.playing_is_vault {
                 self.store.save_position(&self.playing_key, self.position_ms, self.duration_ms);
                 cmds.push(AppCmd::PersistStore);
             }
             cmds.push(AppCmd::Stop);
             self.screen = Screen::Browser;
             self.is_playing = false;
+            self.playing_is_vault = false;
+            return (true, cmds);
+        }
+        if self.tab == BrowserTab::Vault {
+            if self.vault_unlocked {
+                cmds.push(AppCmd::LockVault);
+            }
+            self.tab = BrowserTab::Local;
+            self.scroll_y = 0.0;
+            self.scroll_vel_y = 0.0;
             return (true, cmds);
         }
         if self.tab == BrowserTab::Settings {
@@ -954,16 +1001,17 @@ impl AppState {
         let header_h = 52.0 * d;
         let bottom_h = if wide { 0.0 } else { 54.0 * d };
 
-        // Bottom tab bar (portrait) or left sidebar (wide/unfolded) — 4 tabs!
+        // Bottom tab bar (portrait) or left sidebar (wide/unfolded) — 5 tabs!
         if wide && x < nav_w {
             let ty = y - (top_ins + header_h + 12.0 * d);
             if ty >= 0.0 {
                 let idx = (ty / (48.0 * d)) as usize;
                 let new_tab = match idx {
                     0 => Some(BrowserTab::Local),
-                    1 => Some(BrowserTab::Lan),
-                    2 => Some(BrowserTab::Network),
-                    3 => Some(BrowserTab::Settings),
+                    1 => Some(BrowserTab::Vault),
+                    2 => Some(BrowserTab::Lan),
+                    3 => Some(BrowserTab::Network),
+                    4 => Some(BrowserTab::Settings),
                     _ => None,
                 };
                 if let Some(t) = new_tab {
@@ -972,6 +1020,8 @@ impl AppState {
                     self.scroll_vel_y = 0.0;
                     if t == BrowserTab::Local {
                         cmds.push(AppCmd::RefreshLocal);
+                    } else if t == BrowserTab::Vault {
+                        cmds.push(AppCmd::OpenVaultTab);
                     }
                     return cmds;
                 }
@@ -979,26 +1029,46 @@ impl AppState {
             return cmds;
         }
         if !wide && y >= h - bot_ins - bottom_h {
-            let slot = ((x / (w / 4.0)) as usize).min(3);
+            let slot = ((x / (w / 5.0)) as usize).min(4);
             self.tab = match slot {
                 0 => BrowserTab::Local,
-                1 => BrowserTab::Lan,
-                2 => BrowserTab::Network,
+                1 => BrowserTab::Vault,
+                2 => BrowserTab::Lan,
+                3 => BrowserTab::Network,
                 _ => BrowserTab::Settings,
             };
             self.scroll_y = 0.0;
             self.scroll_vel_y = 0.0;
             if self.tab == BrowserTab::Local {
                 cmds.push(AppCmd::RefreshLocal);
+            } else if self.tab == BrowserTab::Vault {
+                cmds.push(AppCmd::OpenVaultTab);
             }
             return cmds;
         }
 
-        // Top action button on right side of header
+        // Top action button(s) on right side of header
         if y >= top_ins && y < top_ins + header_h {
+            if self.tab == BrowserTab::Vault {
+                if self.vault_unlocked {
+                    if x >= w - 76.0 * d {
+                        cmds.push(AppCmd::LockVault);
+                        return cmds;
+                    }
+                    if x >= w - 144.0 * d {
+                        cmds.push(AppCmd::PromptVaultChangePwd);
+                        return cmds;
+                    }
+                } else if x >= w - 110.0 * d {
+                    cmds.push(AppCmd::OpenVaultTab);
+                    return cmds;
+                }
+                return cmds;
+            }
             if x >= w - 120.0 * d {
                 match self.tab {
                     BrowserTab::Local => cmds.push(AppCmd::RefreshLocal),
+                    BrowserTab::Vault => {}
                     BrowserTab::Lan => cmds.push(AppCmd::PromptAddSmb),
                     BrowserTab::Network => cmds.push(AppCmd::PromptOpenUrl),
                     BrowserTab::Settings => {
@@ -1020,6 +1090,7 @@ impl AppState {
         let content_x = nav_w;
         let content_w = w - nav_w;
         let content_top = top_ins + header_h;
+        let is_long_press = now.saturating_duration_since(self.down_at) >= Duration::from_millis(420);
 
         match self.tab {
             BrowserTab::Local => {
@@ -1066,6 +1137,13 @@ impl AppState {
                     let idx = row * cols + col.min(cols - 1);
                     let list = self.filtered_local_videos();
                     if let Some(v) = list.get(idx) {
+                        if is_long_press && !v.path.is_empty() {
+                            cmds.push(AppCmd::PromptLockLocalVideo {
+                                path: v.path.clone(),
+                                title: v.title.clone(),
+                            });
+                            return cmds;
+                        }
                         let key = if !v.path.is_empty() { v.path.clone() } else { v.content_uri.clone() };
                         let resume_ms = if self.store.settings.resume_enabled {
                             self.store.resume.get(&key).map_or(0, |&(p, _)| p)
@@ -1077,6 +1155,45 @@ impl AppState {
                         let title = v.title.clone();
                         self.open_player_reset(key, title.clone(), now);
                         cmds.push(AppCmd::PlayLocal { path, uri, title, resume_ms });
+                    }
+                }
+            }
+            BrowserTab::Vault => {
+                if !self.vault_has_all_files {
+                    cmds.push(AppCmd::RequestAllFilesAccess);
+                    return cmds;
+                }
+                if !self.vault_unlocked {
+                    cmds.push(AppCmd::OpenVaultTab);
+                    return cmds;
+                }
+                let list_top = content_top + 36.0 * d;
+                let gm = self.local_grid_metrics(content_w, d);
+                let cols = gm.cols;
+                let pad = gm.pad;
+                let gap = gm.gap;
+                let card_w = gm.card_w;
+                let card_h = gm.card_h;
+                let rel_y = y - list_top + self.scroll_y;
+                if rel_y >= 0.0 && x >= content_x + pad {
+                    let col = ((x - content_x - pad) / (card_w + gap)) as usize;
+                    let row = (rel_y / (card_h + gap)) as usize;
+                    let idx = row * cols + col.min(cols - 1);
+                    let card_x = content_x + pad + col.min(cols - 1) as f32 * (card_w + gap);
+                    let card_local_x = x - card_x;
+                    let card_local_y = rel_y - row as f32 * (card_h + gap);
+                    let hit_menu = card_local_x >= card_w - 34.0 * d && card_local_y >= gm.thumb_h;
+                    if let Some(v) = self.vault_videos.get(idx).cloned() {
+                        if is_long_press || hit_menu {
+                            cmds.push(AppCmd::PromptVaultItemMenu {
+                                id: v.id,
+                                title: v.title,
+                            });
+                        } else {
+                            self.open_player_reset(format!("vault:{}", v.id), v.title.clone(), now);
+                            self.playing_is_vault = true;
+                            cmds.push(AppCmd::PlayVault { id: v.id, title: v.title });
+                        }
                     }
                 }
             }
@@ -1262,7 +1379,7 @@ impl AppState {
                             self.store.resume.clear();
                             Some(format!("Cleared {n} saved resume item(s)"))
                         }
-                        "about" => Some("Holo Video v0.2.1 · Pure-Rust GPU Player".into()),
+                        "about" => Some("Holo Video v0.3.0 · Pure-Rust GPU Player".into()),
                         _ => None,
                     };
                     if let Some(m) = msg {

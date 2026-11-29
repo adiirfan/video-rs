@@ -78,6 +78,20 @@ pub fn draw_ui<F>(
         Screen::Player => draw_player_osd(gl, r, batch, state, w, h, d, top_ins, bot_ins, accent, white, quiet),
     }
 
+    // Centered busy overlay while Vault Argon2id / encryption / restore runs
+    if let Some(msg) = &state.vault_busy {
+        batch.rect(Rect::new(0.0, 0.0, w, h), Rgba::hex(BLACK).with_alpha(0.62), 0.0);
+        let em = 14.5 * d;
+        let tw = r.measure(msg, em, w - 72.0 * d, Weight::Medium);
+        let bw = (tw + 48.0 * d).max(200.0 * d);
+        let bh = 62.0 * d;
+        let bx = (w - bw) * 0.5;
+        let by = (h - bh) * 0.5;
+        batch.rect(Rect::new(bx, by, bw, bh), Rgba::hex(0x1B1B1B), 3.0 * d);
+        batch.outline(Rect::new(bx, by, bw, bh), accent, 3.0 * d, 1.5 * d);
+        r.text(gl, batch, msg, bx + (bw - tw) * 0.5, by + bh * 0.5 + r.ascent(em) * 0.5 - 0.5 * d, em, tw + 4.0, white, Weight::Medium);
+    }
+
     // Floating Holo toast (hidden in PiP)
     if !state.in_pip && let Some((msg, _)) = &state.toast {
         let em = 13.0 * d;
@@ -281,6 +295,163 @@ fn draw_browser<F>(
                 }
             }
         }
+        BrowserTab::Vault => {
+            if !state.vault_has_all_files {
+                let cy = content_top + 110.0 * d;
+                draw_lock_icon(batch, content_x + content_w * 0.5 - 22.0 * d, cy - 52.0 * d, 44.0 * d, accent);
+                let h1 = "Allow All Files Access";
+                let h2 = "Needed to share .HoloVault with Holo Files & Gallery";
+                let em1 = 17.0 * d;
+                let em2 = 12.5 * d;
+                let w1 = r.measure(h1, em1, content_w - 32.0 * d, Weight::Medium);
+                let w2 = r.measure(h2, em2, content_w - 32.0 * d, Weight::Regular);
+                r.text(gl, batch, h1, content_x + (content_w - w1) * 0.5, cy + 16.0 * d, em1, content_w - 32.0 * d, white, Weight::Medium);
+                r.text(gl, batch, h2, content_x + (content_w - w2) * 0.5, cy + 40.0 * d, em2, content_w - 32.0 * d, quiet, Weight::Regular);
+                let btn_w = 210.0 * d;
+                let btn = Rect::new(content_x + (content_w - btn_w) * 0.5, cy + 64.0 * d, btn_w, 42.0 * d);
+                batch.rect(btn, accent.with_alpha(0.18), 3.0 * d);
+                batch.outline(btn, accent, 3.0 * d, 1.4 * d);
+                let bl = "OPEN SETTINGS";
+                let bem = 13.0 * d;
+                let bw = r.measure(bl, bem, btn.w, Weight::Bold);
+                r.text(gl, batch, bl, btn.x + (btn.w - bw) * 0.5, btn.y + btn.h * 0.5 + r.ascent(bem) * 0.5 - 0.5 * d, bem, bw + 4.0, accent, Weight::Bold);
+            } else if !state.vault_unlocked {
+                let cy = content_top + 110.0 * d;
+                draw_lock_icon(batch, content_x + content_w * 0.5 - 22.0 * d, cy - 52.0 * d, 44.0 * d, accent);
+                let h1 = if state.vault_exists { "Private Vault is locked" } else { "Create Private Vault" };
+                let h2 = "Shared encrypted vault across Holo Files, Gallery & Video";
+                let em1 = 17.5 * d;
+                let em2 = 12.5 * d;
+                let w1 = r.measure(h1, em1, content_w - 32.0 * d, Weight::Medium);
+                let w2 = r.measure(h2, em2, content_w - 32.0 * d, Weight::Regular);
+                r.text(gl, batch, h1, content_x + (content_w - w1) * 0.5, cy + 16.0 * d, em1, content_w - 32.0 * d, white, Weight::Medium);
+                r.text(gl, batch, h2, content_x + (content_w - w2) * 0.5, cy + 40.0 * d, em2, content_w - 32.0 * d, quiet, Weight::Regular);
+                let btn_w = 220.0 * d;
+                let btn = Rect::new(content_x + (content_w - btn_w) * 0.5, cy + 66.0 * d, btn_w, 44.0 * d);
+                batch.rect(btn, accent.with_alpha(0.18), 3.0 * d);
+                batch.outline(btn, accent, 3.0 * d, 1.4 * d);
+                let bl = if state.vault_exists { "UNLOCK PRIVATE VAULT" } else { "SET UP PRIVATE VAULT" };
+                let bem = 13.0 * d;
+                let bw = r.measure(bl, bem, btn.w, Weight::Bold);
+                r.text(gl, batch, bl, btn.x + (btn.w - bw) * 0.5, btn.y + btn.h * 0.5 + r.ascent(bem) * 0.5 - 0.5 * d, bem, bw + 4.0, accent, Weight::Bold);
+                let tip = "Tip: Long-press any Local video to lock it in Private Vault";
+                let em3 = 11.5 * d;
+                let w3 = r.measure(tip, em3, content_w - 32.0 * d, Weight::Regular);
+                r.text(gl, batch, tip, content_x + (content_w - w3) * 0.5, cy + 138.0 * d, em3, content_w - 32.0 * d, quiet, Weight::Regular);
+            } else if state.vault_videos.is_empty() {
+                let cy = content_top + 110.0 * d;
+                draw_lock_icon(batch, content_x + content_w * 0.5 - 22.0 * d, cy - 52.0 * d, 44.0 * d, accent);
+                for (i, msg) in [
+                    "No encrypted videos in Private Vault",
+                    "Long-press any video in LOCAL to lock it here",
+                    "Videos locked in Holo Files & Gallery also appear here",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let em = if i == 0 { 16.0 * d } else { 12.5 * d };
+                    let col = if i == 0 { white } else { quiet };
+                    let tw = r.measure(msg, em, content_w - 32.0 * d, Weight::Regular);
+                    r.text(gl, batch, msg, content_x + (content_w - tw) * 0.5, cy + 16.0 * d + i as f32 * 26.0 * d, em, content_w - 32.0 * d, col, Weight::Regular);
+                }
+            } else {
+                let list_top = content_top + 36.0 * d;
+                let gm = state.local_grid_metrics(content_w, d);
+                let cols = gm.cols;
+                let pad = gm.pad;
+                let gap = gm.gap;
+                let card_w = gm.card_w;
+                let thumb_h = gm.thumb_h;
+                let card_h = gm.card_h;
+                let pscale = state.pinch_visual_scale;
+
+                for (idx, v) in state.vault_videos.iter().enumerate() {
+                    let col = idx % cols;
+                    let row = idx / cols;
+                    let base_cx = content_x + pad + col as f32 * (card_w + gap);
+                    let base_cy = list_top + row as f32 * (card_h + gap) - state.scroll_y;
+                    if base_cy + card_h < content_top || base_cy > content_bot {
+                        continue;
+                    }
+                    let dw = card_w * pscale;
+                    let dh = card_h * pscale;
+                    let dth = thumb_h * pscale;
+                    let cx = base_cx + (card_w - dw) * 0.5;
+                    let cy = base_cy + (card_h - dh) * 0.5;
+
+                    batch.rect(Rect::new(cx, cy, dw, dh), Rgba::hex(CARD_BG), 3.0 * d);
+                    batch.outline(Rect::new(cx, cy, dw, dh), accent.with_alpha(0.32), 3.0 * d, 1.0 * d);
+
+                    let thumb_rect = Rect::new(cx, cy, dw, dth);
+                    if let Some(uv) = r.icon_uv(&v.path) {
+                        batch.image(thumb_rect, uv, 2.0 * d, 1.0);
+                    } else {
+                        batch.rect(thumb_rect, Rgba::hex(0x0B141A), 2.0 * d);
+                        let tri = if cols >= 4 { 7.5 * d } else if cols == 3 { 9.0 * d } else { 11.0 * d };
+                        draw_play_triangle(batch, cx + dw * 0.5, cy + dth * 0.5, tri, accent.with_alpha(0.8));
+                        fetch_thumb(&v.path);
+                    }
+
+                    // Duration pill (bottom-right)
+                    if v.duration_ms > 0 {
+                        let dur = format_time(v.duration_ms);
+                        let em_d = if cols >= 4 { 8.5 * d } else if cols == 3 { 9.5 * d } else { 10.5 * d };
+                        let hpad = if cols >= 4 { 3.5 * d } else { 5.0 * d };
+                        let dw_t = r.measure(&dur, em_d, dw - 8.0 * d, Weight::Medium);
+                        let pw = dw_t + hpad * 2.0;
+                        let ph = if cols >= 4 { 14.0 * d } else if cols == 3 { 16.0 * d } else { 18.0 * d };
+                        let inset = if cols >= 4 { 3.0 * d } else { 5.0 * d };
+                        let px = cx + dw - pw - inset;
+                        let py = cy + dth - ph - inset;
+                        batch.rect(Rect::new(px, py, pw, ph), Rgba::hex(BLACK).with_alpha(0.78), 2.0 * d);
+                        r.text(gl, batch, &dur, px + hpad, py + ph * 0.5 + r.ascent(em_d) * 0.5 - 0.5 * d, em_d, dw_t + 2.0, white, Weight::Medium);
+                    }
+
+                    // Resolution or VAULT badge (top-left)
+                    if cols <= 3 {
+                        let res = v.resolution_tag();
+                        let tag = if res.is_empty() { "VAULT" } else { res.as_str() };
+                        let em_r = if cols == 3 { 8.5 * d } else { 9.5 * d };
+                        let rw = r.measure(tag, em_r, 56.0 * d, Weight::Bold);
+                        let pw = rw + (if cols == 3 { 6.0 * d } else { 8.0 * d });
+                        let ph = if cols == 3 { 14.0 * d } else { 16.0 * d };
+                        let inset = if cols == 3 { 4.0 * d } else { 5.0 * d };
+                        batch.rect(Rect::new(cx + inset, cy + inset, pw, ph), accent.with_alpha(0.88), 2.0 * d);
+                        r.text(gl, batch, tag, cx + inset + (pw - rw) * 0.5, cy + inset + ph * 0.5 + r.ascent(em_r) * 0.5 - 0.5 * d, em_r, rw + 2.0, Rgba::hex(BLACK), Weight::Bold);
+                    }
+
+                    // Metadata + ⋮ action dots on right
+                    let meta_right = if cols <= 2 { 28.0 * d } else { 18.0 * d };
+                    if cols == 1 {
+                        r.text(gl, batch, &v.title, cx + 10.0 * d, cy + dth + 23.0 * d, 15.0 * d, dw - meta_right - 14.0 * d, white, Weight::Medium);
+                        let sub = format!("Encrypted · {}", format_size(v.size_bytes));
+                        r.text(gl, batch, &sub, cx + 10.0 * d, cy + dth + 43.0 * d, 11.5 * d, dw - meta_right - 14.0 * d, quiet, Weight::Regular);
+                    } else if cols == 2 {
+                        r.text(gl, batch, &v.title, cx + 8.0 * d, cy + dth + 21.0 * d, 13.0 * d, dw - meta_right - 10.0 * d, white, Weight::Regular);
+                        let sub = format!("Encrypted · {}", format_size(v.size_bytes));
+                        r.text(gl, batch, &sub, cx + 8.0 * d, cy + dth + 40.0 * d, 10.5 * d, dw - meta_right - 10.0 * d, quiet, Weight::Regular);
+                    } else if cols == 3 {
+                        r.text(gl, batch, &v.title, cx + 6.0 * d, cy + dth + 17.0 * d, 11.5 * d, dw - meta_right - 6.0 * d, white, Weight::Regular);
+                        r.text(gl, batch, &format_size(v.size_bytes), cx + 6.0 * d, cy + dth + 32.0 * d, 9.5 * d, dw - meta_right - 6.0 * d, quiet, Weight::Regular);
+                    } else {
+                        let em_t = 10.5 * d;
+                        r.text(gl, batch, &v.title, cx + 5.0 * d, cy + dth + (dh - dth) * 0.5 + r.ascent(em_t) * 0.5 - 1.0 * d, em_t, dw - 10.0 * d, white, Weight::Regular);
+                    }
+                    if cols <= 3 {
+                        let mx = cx + dw - 14.0 * d;
+                        let my = cy + dth + (dh - dth) * 0.5;
+                        for dy in [-5.0, 0.0, 5.0] {
+                            batch.circle(mx, my + dy * d, 1.5 * d, quiet);
+                        }
+                    }
+                }
+
+                // Subtle encrypted banner strip at top of vault grid
+                batch.rect(Rect::new(content_x, content_top, content_w, 34.0 * d), Rgba::hex(BG_DARK), 0.0);
+                let summary = format!("{} encrypted · Tap ⋮ or long-press to Restore / Delete", state.vault_videos.len());
+                r.text(gl, batch, &summary, content_x + 14.0 * d, content_top + 22.0 * d, 11.5 * d, content_w - 28.0 * d, quiet, Weight::Regular);
+            }
+        }
         BrowserTab::Lan => {
             let list_top = content_top + 8.0 * d;
             let row_h = 64.0 * d;
@@ -425,6 +596,7 @@ fn draw_browser<F>(
     batch.rect(Rect::new(0.0, top_ins + header_h - 2.0 * d, w, 2.0 * d), accent, 0.0);
     let title = match state.tab {
         BrowserTab::Local => "Holo Video".to_string(),
+        BrowserTab::Vault => "Private Vault".to_string(),
         BrowserTab::Lan => match &state.smb_active_server {
             Some(srv) => format!("‹  {} {}", srv.name, state.smb_path),
             None => "LAN / SMB".to_string(),
@@ -433,21 +605,35 @@ fn draw_browser<F>(
         BrowserTab::Settings => "Settings".to_string(),
     };
     let em_h = 19.0 * d;
-    r.text(gl, batch, &title, content_x + 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_h) * 0.5 - 1.0 * d, em_h, content_w - 140.0 * d, white, Weight::Light);
+    r.text(gl, batch, &title, content_x + 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_h) * 0.5 - 1.0 * d, em_h, content_w - 150.0 * d, white, Weight::Light);
 
-    let act_lbl = match state.tab {
-        BrowserTab::Local => "REFRESH",
-        BrowserTab::Lan => "+ SERVER",
-        BrowserTab::Network => "+ URL",
-        BrowserTab::Settings => "RESET",
-    };
-    let em_a = 11.5 * d;
-    let aw = r.measure(act_lbl, em_a, 100.0 * d, Weight::Bold);
-    r.text(gl, batch, act_lbl, w - aw - 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_a) * 0.5, em_a, aw + 4.0, accent, Weight::Bold);
+    if state.tab == BrowserTab::Vault && state.vault_unlocked {
+        let em_a = 11.5 * d;
+        let lw = r.measure("LOCK", em_a, 60.0 * d, Weight::Bold);
+        let lock_rc = Rect::new(w - 72.0 * d, top_ins + 10.0 * d, 58.0 * d, 32.0 * d);
+        batch.rect(lock_rc, accent.with_alpha(0.18), 2.0 * d);
+        batch.outline(lock_rc, accent, 2.0 * d, 1.0 * d);
+        r.text(gl, batch, "LOCK", lock_rc.x + (lock_rc.w - lw) * 0.5, lock_rc.y + lock_rc.h * 0.5 + r.ascent(em_a) * 0.5 - 0.5 * d, em_a, lw + 4.0, accent, Weight::Bold);
+
+        let pw = r.measure("PWD", em_a, 54.0 * d, Weight::Bold);
+        r.text(gl, batch, "PWD", lock_rc.x - pw - 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_a) * 0.5, em_a, pw + 4.0, quiet, Weight::Bold);
+    } else {
+        let act_lbl = match state.tab {
+            BrowserTab::Local => "REFRESH",
+            BrowserTab::Vault => "UNLOCK",
+            BrowserTab::Lan => "+ SERVER",
+            BrowserTab::Network => "+ URL",
+            BrowserTab::Settings => "RESET",
+        };
+        let em_a = 11.5 * d;
+        let aw = r.measure(act_lbl, em_a, 100.0 * d, Weight::Bold);
+        r.text(gl, batch, act_lbl, w - aw - 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_a) * 0.5, em_a, aw + 4.0, accent, Weight::Bold);
+    }
 
     // 3. Responsive Navigation: Left Sidebar (unfolded/wide) OR Bottom Holo Bar (portrait)
     let tabs = [
         (BrowserTab::Local, "LOCAL"),
+        (BrowserTab::Vault, "VAULT"),
         (BrowserTab::Lan, "LAN"),
         (BrowserTab::Network, "HLS"),
         (BrowserTab::Settings, "SETTINGS"),
@@ -469,16 +655,16 @@ fn draw_browser<F>(
         let by = h - bot_ins - bottom_h;
         batch.rect(Rect::new(0.0, by, w, bottom_h + bot_ins), Rgba::hex(BAR_BG), 0.0);
         batch.rect(Rect::new(0.0, by, w, 1.0 * d), Rgba::hex(DIVIDER), 0.0);
-        let sw = w / 4.0;
+        let sw = w / 5.0;
         for (i, (t, lbl)) in tabs.iter().enumerate() {
             let active = state.tab == *t;
             let tx = i as f32 * sw;
             if active {
-                batch.rect(Rect::new(tx + 10.0 * d, by, sw - 20.0 * d, 2.5 * d), accent, 0.0);
+                batch.rect(Rect::new(tx + 6.0 * d, by, sw - 12.0 * d, 2.5 * d), accent, 0.0);
             }
-            let em = 11.5 * d;
-            let tw = r.measure(lbl, em, sw - 8.0 * d, Weight::Bold);
-            r.text(gl, batch, lbl, tx + (sw - tw) * 0.5, by + bottom_h * 0.5 + r.ascent(em) * 0.5, em, sw - 8.0 * d, if active { accent } else { quiet }, Weight::Bold);
+            let em = 10.8 * d;
+            let tw = r.measure(lbl, em, sw - 6.0 * d, Weight::Bold);
+            r.text(gl, batch, lbl, tx + (sw - tw) * 0.5, by + bottom_h * 0.5 + r.ascent(em) * 0.5, em, sw - 6.0 * d, if active { accent } else { quiet }, Weight::Bold);
         }
     }
 }
@@ -747,6 +933,17 @@ fn draw_chip(
     let em = 11.0 * d;
     let tw = r.measure(lbl, em, w - 10.0 * d, Weight::Bold);
     r.text(gl, batch, lbl, x + (w - tw) * 0.5, y + h * 0.5 + r.ascent(em) * 0.5, em, w - 10.0 * d, if selected { white } else { quiet }, Weight::Bold);
+}
+
+fn draw_lock_icon(batch: &mut Batch, x: f32, y: f32, size: f32, c: Rgba) {
+    let u = size / 24.0;
+    let lw = 1.9 * u;
+    batch.outline(Rect::new(x + 7.5 * u, y + 3.0 * u, 9.0 * u, 9.0 * u), c, 4.5 * u, lw);
+    let body = Rect::new(x + 4.5 * u, y + 10.5 * u, 15.0 * u, 10.5 * u);
+    batch.rect(body, Rgba::hex(BG_DARK), 1.5 * u);
+    batch.outline(body, c, 1.5 * u, lw);
+    batch.circle(x + 12.0 * u, y + 14.8 * u, 1.6 * u, c);
+    batch.rect(Rect::new(x + 11.2 * u, y + 15.5 * u, 1.6 * u, 2.8 * u), c, 0.0);
 }
 
 fn draw_play_triangle(batch: &mut Batch, cx: f32, cy: f32, r: f32, col: Rgba) {

@@ -6,6 +6,7 @@
 mod av1_dec;
 mod draw_ass;
 mod draw_ui;
+mod vault_bridge;
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -22,7 +23,7 @@ use video_core::hls::{self, HlsVariant};
 use video_core::mkv::{self, MkvMetadata};
 use video_core::model::{LocalStore, SmbServer, VideoItem};
 use video_core::smb;
-use video_core::ui::{AppCmd, AppState, AudioTrackEntry, Screen, SubTrackEntry};
+use video_core::ui::{AppCmd, AppState, AudioTrackEntry, BrowserTab, Screen, SubTrackEntry};
 use video_draw::batch::Batch;
 use video_platform::gl_surface::GlSurface;
 use video_platform::render::{Renderer, RendererConfig};
@@ -32,6 +33,7 @@ use ndk_sys::ANativeWindow;
 use crate::av1_dec::{Av1Decoder, Av1Frame};
 use crate::draw_ass::AssCompositor;
 use crate::draw_ui::{THUMB_PX, compute_video_rect, draw_ui};
+use crate::vault_bridge::{VAULT_THUMB_PREFIX, VaultEvent, VaultReq};
 
 enum Msg {
     Init {
@@ -119,6 +121,12 @@ enum Msg {
     PipChanged(bool),
     PipAction(i32), // 0=toggle, -1=-10s, 1=+10s
     Toast(String),
+    AppResume,
+    AppBackground,
+    VaultBioResult { kind: i32, key: Option<[u8; 32]>, msg: String },
+    VaultSubmit { kind: i32, a: String, b: String },
+    VaultAction { kind: i32, a: String, b: String },
+    VaultEvt(VaultEvent),
 }
 
 struct Engine {
@@ -186,6 +194,13 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
     let mut top_ins = 0.0f32;
     let mut bot_ins = 0.0f32;
     let mut activity: Option<Global<JObject<'static>>> = None;
+    let vault_activity: Arc<Mutex<Option<Global<JObject<'static>>>>> = Arc::new(Mutex::new(None));
+    let vault_tx = vault_bridge::spawn_vault_worker(vm.clone(), vault_activity.clone(), |ev| {
+        send(Msg::VaultEvt(ev));
+    });
+    let mut pending_vault_import: Option<(String, String)> = None;
+    let mut vault_thumb_keys: HashSet<String> = HashSet::new();
+    let mut active_vault_play_handle: Option<i64> = None;
 
     let mut window: *mut ANativeWindow = std::ptr::null_mut();
     let mut gfx: Option<GlSurface> = None;
@@ -244,7 +259,11 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 Msg::Init { data_dir: dir, density: d, activity: act } => {
                     data_dir = dir;
                     density = d.max(0.75);
+                    let act_clone = vm.attach_current_thread(|env| env.new_global_ref(&act)).ok();
+                    *vault_activity.lock().unwrap() = act_clone;
                     activity = Some(act);
+                    state.vault_has_all_files = call_java_bool(&vm, activity.as_ref(), "hasAllFilesAccess");
+                    state.vault_exists = vault_bridge::vault_exists();
                     let store = std::fs::read_to_string(data_dir.join("store.txt"))
                         .map(|t| LocalStore::from_text(&t))
                         .unwrap_or_else(|_| LocalStore::from_text(""));
@@ -348,7 +367,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         state.video_w = vid_w;
                         state.video_h = vid_h;
                     }
-                    if playing && state.store.settings.resume_enabled && now >= last_pos_save + Duration::from_secs(5) {
+                    if playing && !state.playing_is_vault && state.store.settings.resume_enabled && now >= last_pos_save + Duration::from_secs(5) {
                         last_pos_save = now;
                         state.store.save_position(&state.playing_key, state.position_ms, state.duration_ms);
                         let _ = std::fs::write(data_dir.join("store.txt"), state.store.to_text());
@@ -459,7 +478,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         if duration_ms > 0 && state.duration_ms == 0 {
                             state.duration_ms = duration_ms;
                         }
-                        call_java_play(&vm, activity.as_ref(), &play_url, if is_fmp4 { 0 } else { resume_ms });
+                        call_java_play(&vm, activity.as_ref(), &play_url, &state.playing_title, if is_fmp4 { 0 } else { resume_ms });
                         dirty = true;
                     }
                 }
@@ -559,6 +578,213 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     state.set_toast(m, now);
                     dirty = true;
                 }
+                Msg::AppResume => {
+                    let prev_all = state.vault_has_all_files;
+                    state.vault_has_all_files = call_java_bool(&vm, activity.as_ref(), "hasAllFilesAccess");
+                    state.vault_exists = vault_bridge::vault_exists();
+                    if !prev_all && state.vault_has_all_files && state.tab == BrowserTab::Vault && !state.vault_unlocked {
+                        cmds.push(AppCmd::OpenVaultTab);
+                    }
+                    dirty = true;
+                }
+                Msg::AppBackground => {
+                    if state.vault_unlocked || state.playing_is_vault {
+                        cmds.push(AppCmd::LockVault);
+                    }
+                    dirty = true;
+                }
+                Msg::VaultBioResult { kind, key, msg } => {
+                    match kind {
+                        1 => {
+                            state.set_toast("Fingerprint unlock enabled", now);
+                        }
+                        2 => {
+                            if let Some(k) = key {
+                                state.vault_busy = Some("Unlocking Private Vault...".into());
+                                let _ = vault_tx.send(VaultReq::UnlockKey { key: k });
+                            }
+                        }
+                        3 => {
+                            let has_bio = call_java_bool(&vm, activity.as_ref(), "hasVaultBiometric");
+                            call_java_prompt_vault_unlock(&vm, activity.as_ref(), has_bio, &msg);
+                        }
+                        _ => {
+                            if !msg.is_empty() {
+                                state.set_toast(msg, now);
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+                Msg::VaultSubmit { kind, a, b } => {
+                    match kind {
+                        1 => {
+                            state.vault_busy = Some("Creating Private Vault...".into());
+                            let _ = vault_tx.send(VaultReq::Create { password: a });
+                        }
+                        2 => {
+                            state.vault_busy = Some("Unlocking Private Vault...".into());
+                            let _ = vault_tx.send(VaultReq::UnlockPwd { password: a });
+                        }
+                        3 => {
+                            state.vault_busy = Some("Updating vault password...".into());
+                            let _ = vault_tx.send(VaultReq::ChangePwd { old_pwd: a, new_pwd: b });
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+                Msg::VaultAction { kind, a, b } => {
+                    match kind {
+                        1 => {
+                            // Move Local video into Private Vault
+                            state.vault_has_all_files = call_java_bool(&vm, activity.as_ref(), "hasAllFilesAccess");
+                            if !state.vault_has_all_files {
+                                state.tab = BrowserTab::Vault;
+                                call_java_void(&vm, activity.as_ref(), "onRequestAllFilesAccess");
+                            } else if state.vault_unlocked {
+                                state.vault_busy = Some("Encrypting video into Private Vault...".into());
+                                let _ = vault_tx.send(VaultReq::ImportLocal { path: a, title: b });
+                            } else {
+                                pending_vault_import = Some((a, b));
+                                state.tab = BrowserTab::Vault;
+                                cmds.push(AppCmd::OpenVaultTab);
+                            }
+                        }
+                        2 => {
+                            // Play from Vault item menu
+                            state.open_player_reset(format!("vault:{a}"), b.clone(), now);
+                            state.playing_is_vault = true;
+                            cmds.push(AppCmd::PlayVault { id: a, title: b });
+                        }
+                        3 => {
+                            // Restore out of Private Vault
+                            state.vault_busy = Some("Restoring video to device...".into());
+                            let _ = vault_tx.send(VaultReq::Restore { id: a, title: b });
+                        }
+                        4 => {
+                            // Permanent delete from Private Vault
+                            state.vault_busy = Some("Deleting...".into());
+                            let _ = vault_tx.send(VaultReq::Delete { id: a, title: b });
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+                Msg::VaultEvt(ev) => {
+                    match ev {
+                        VaultEvent::Created(Ok((items, mk))) => {
+                            state.vault_busy = None;
+                            state.vault_unlocked = true;
+                            state.vault_exists = true;
+                            state.vault_videos = items;
+                            call_java_bool_arg(&vm, activity.as_ref(), "onSetSecureScreen", true);
+                            if call_java_bool(&vm, activity.as_ref(), "canUseBiometrics") {
+                                call_java_enroll_bio(&vm, activity.as_ref(), &mk);
+                            } else {
+                                state.set_toast("Private Vault created", now);
+                            }
+                            if let Some((path, title)) = pending_vault_import.take() {
+                                state.vault_busy = Some("Encrypting video into Private Vault...".into());
+                                let _ = vault_tx.send(VaultReq::ImportLocal { path, title });
+                            }
+                        }
+                        VaultEvent::Created(Err(e)) => {
+                            state.vault_busy = None;
+                            call_java_string(&vm, activity.as_ref(), "onPromptVaultSetup", &e);
+                        }
+                        VaultEvent::Unlocked(Ok((items, mk, via_bio))) => {
+                            state.vault_busy = None;
+                            state.vault_unlocked = true;
+                            state.vault_exists = true;
+                            state.vault_videos = items;
+                            call_java_bool_arg(&vm, activity.as_ref(), "onSetSecureScreen", true);
+                            if !via_bio
+                                && call_java_bool(&vm, activity.as_ref(), "canUseBiometrics")
+                                && !call_java_bool(&vm, activity.as_ref(), "hasVaultBiometric")
+                            {
+                                call_java_enroll_bio(&vm, activity.as_ref(), &mk);
+                            }
+                            if let Some((path, title)) = pending_vault_import.take() {
+                                state.vault_busy = Some("Encrypting video into Private Vault...".into());
+                                let _ = vault_tx.send(VaultReq::ImportLocal { path, title });
+                            }
+                        }
+                        VaultEvent::Unlocked(Err(e)) => {
+                            state.vault_busy = None;
+                            let has_bio = call_java_bool(&vm, activity.as_ref(), "hasVaultBiometric");
+                            call_java_prompt_vault_unlock(&vm, activity.as_ref(), has_bio, &e);
+                        }
+                        VaultEvent::ChangedPwd(Ok(())) => {
+                            state.vault_busy = None;
+                            call_java_void(&vm, activity.as_ref(), "clearVaultBiometric");
+                            state.set_toast("Vault password updated", now);
+                        }
+                        VaultEvent::ChangedPwd(Err(e)) => {
+                            state.vault_busy = None;
+                            call_java_string(&vm, activity.as_ref(), "onPromptVaultChangePwd", &e);
+                        }
+                        VaultEvent::Imported { items, title, err } => {
+                            state.vault_busy = None;
+                            if !items.is_empty() || state.vault_unlocked {
+                                state.vault_videos = items;
+                            }
+                            cmds.push(AppCmd::RefreshLocal);
+                            if let Some(e) = err {
+                                state.set_toast(e, now);
+                            } else {
+                                state.set_toast(format!("Locked in Private Vault: {title}"), now);
+                            }
+                        }
+                        VaultEvent::Restored { items, title, err } => {
+                            state.vault_busy = None;
+                            state.vault_videos = items;
+                            cmds.push(AppCmd::RefreshLocal);
+                            if let Some(e) = err {
+                                state.set_toast(e, now);
+                            } else {
+                                state.set_toast(format!("Restored: {title}"), now);
+                            }
+                        }
+                        VaultEvent::Deleted { items, title, err } => {
+                            state.vault_busy = None;
+                            state.vault_videos = items;
+                            if let Some(e) = err {
+                                state.set_toast(e, now);
+                            } else {
+                                state.set_toast(format!("Deleted: {title}"), now);
+                            }
+                        }
+                        VaultEvent::ThumbAndInfo { id, rgba, dur_ms, width, height } => {
+                            let key = format!("{VAULT_THUMB_PREFIX}{id}");
+                            thumb_inflight.remove(&key);
+                            if let Some(v) = state.vault_videos.iter_mut().find(|v| v.id == id) {
+                                if dur_ms > 0 { v.duration_ms = dur_ms; }
+                                if width > 0 { v.width = width; }
+                                if height > 0 { v.height = height; }
+                            }
+                            if let (Some(bytes), Some(g), Some(r)) = (rgba, gfx.as_ref(), renderer.as_mut())
+                                && bytes.len() == (THUMB_PX * THUMB_PX * 4) as usize
+                            {
+                                r.icon(g.gl(), &key, &bytes, THUMB_PX, THUMB_PX);
+                                vault_thumb_keys.insert(key);
+                            }
+                        }
+                        VaultEvent::PlayReady { id, title, handle } => {
+                            if let Some(old) = active_vault_play_handle.replace(handle) {
+                                vault_bridge::close_stream_handle(old);
+                            }
+                            if state.screen == Screen::Player && state.playing_is_vault && state.playing_key == format!("vault:{id}") {
+                                call_java_play(&vm, activity.as_ref(), &format!("vault://{handle}"), "", 0);
+                                if title.to_ascii_lowercase().ends_with(".mkv") || title.to_ascii_lowercase().ends_with(".webm") {
+                                    let pkey = state.playing_key.clone();
+                                    thread::spawn(move || probe_vault_media(pkey, handle));
+                                }
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
             }
         }
 
@@ -586,21 +812,30 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
         // Execute AppCmds
         for cmd in cmds {
             match cmd {
-                AppCmd::PlayLocal { path, uri, title: _, resume_ms } => {
+                AppCmd::PlayLocal { path, uri, title, resume_ms } => {
                     ass_comp.clear_embedded_fonts();
                     active_mkv_meta = None;
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
                     }
                     let target = if !uri.is_empty() { uri } else { path.clone() };
-                    call_java_play(&vm, activity.as_ref(), &target, resume_ms);
+                    call_java_play(&vm, activity.as_ref(), &target, &title, resume_ms);
                     // Background MKV + sidecar ASS/SRT probe!
                     if !path.is_empty() {
                         let key = state.playing_key.clone();
                         thread::spawn(move || probe_local_media(key, path));
                     }
                 }
-                AppCmd::PlayUrl { url, title: _, resume_ms, is_hls } => {
+                AppCmd::PlayVault { id, title } => {
+                    ass_comp.clear_embedded_fonts();
+                    active_mkv_meta = None;
+                    if let Some(vp) = video_pass.as_mut() {
+                        vp.clear_subtitle();
+                    }
+                    call_java_bool_arg(&vm, activity.as_ref(), "onSetSecureScreen", true);
+                    let _ = vault_tx.send(VaultReq::PreparePlay { id, title });
+                }
+                AppCmd::PlayUrl { url, title, resume_ms, is_hls } => {
                     ass_comp.clear_embedded_fonts();
                     active_mkv_meta = None;
                     if let Some(vp) = video_pass.as_mut() {
@@ -631,10 +866,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                             }),
                         });
                     } else {
-                        call_java_play(&vm, activity.as_ref(), &url, resume_ms);
+                        call_java_play(&vm, activity.as_ref(), &url, &title, resume_ms);
                     }
                 }
-                AppCmd::PlaySmb { server, path, title: _, resume_ms } => {
+                AppCmd::PlaySmb { server, path, title, resume_ms } => {
                     ass_comp.clear_embedded_fonts();
                     active_mkv_meta = None;
                     if let Some(vp) = video_pass.as_mut() {
@@ -642,7 +877,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     }
                     match smb::register_smb_stream_url(server.clone(), path.clone()) {
                         Ok(local_url) => {
-                            call_java_play(&vm, activity.as_ref(), &local_url, resume_ms);
+                            call_java_play(&vm, activity.as_ref(), &local_url, &title, resume_ms);
                             let key = state.playing_key.clone();
                             thread::spawn(move || probe_smb_media(key, server, path));
                         }
@@ -655,6 +890,9 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     ass_comp.clear_embedded_fonts();
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
+                    }
+                    if let Some(old) = active_vault_play_handle.take() {
+                        vault_bridge::close_stream_handle(old);
                     }
                     call_java_void(&vm, activity.as_ref(), "onStopPlayer");
                 }
@@ -674,7 +912,13 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                             let key = state.playing_key.clone();
                             let lbl = entry.label.clone();
                             thread::spawn(move || {
-                                let doc = if let Some(srv) = smb_srv {
+                                let doc = if let Some(h_str) = fpath.strip_prefix("vault_handle:") {
+                                    h_str
+                                        .parse::<i64>()
+                                        .ok()
+                                        .and_then(vault_bridge::open_cloned_reader)
+                                        .map(|mut r| mkv::extract_subtitle_track(&mut r, &meta, &tr))
+                                } else if let Some(srv) = smb_srv {
                                     smb::SmbFileReader::open(&srv, &fpath)
                                         .ok()
                                         .map(|mut r| mkv::extract_subtitle_track(&mut r, &meta, &tr))
@@ -705,6 +949,61 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 AppCmd::PromptAddSmb => call_java_void(&vm, activity.as_ref(), "onPromptAddSmb"),
                 AppCmd::PromptOpenUrl => call_java_void(&vm, activity.as_ref(), "onPromptOpenUrl"),
                 AppCmd::RequestStoragePermission => call_java_void(&vm, activity.as_ref(), "onRequestStoragePermission"),
+                AppCmd::RequestAllFilesAccess => call_java_void(&vm, activity.as_ref(), "onRequestAllFilesAccess"),
+                AppCmd::OpenVaultTab => {
+                    state.vault_has_all_files = call_java_bool(&vm, activity.as_ref(), "hasAllFilesAccess");
+                    state.vault_exists = vault_bridge::vault_exists();
+                    if !state.vault_has_all_files {
+                        // Vault tab shows the crisp Allow All Files Access card
+                    } else if !state.vault_unlocked {
+                        if !state.vault_exists {
+                            call_java_string(&vm, activity.as_ref(), "onPromptVaultSetup", "");
+                        } else if call_java_bool(&vm, activity.as_ref(), "hasVaultBiometric") {
+                            call_java_void(&vm, activity.as_ref(), "onUnlockVaultBiometric");
+                        } else {
+                            call_java_prompt_vault_unlock(&vm, activity.as_ref(), false, "");
+                        }
+                    }
+                }
+                AppCmd::LockVault => {
+                    if state.screen == Screen::Player && state.playing_is_vault {
+                        ass_comp.clear_embedded_fonts();
+                        if let Some(vp) = video_pass.as_mut() {
+                            vp.clear_subtitle();
+                        }
+                        call_java_void(&vm, activity.as_ref(), "onStopPlayer");
+                        state.screen = Screen::Browser;
+                        state.is_playing = false;
+                        state.playing_is_vault = false;
+                    }
+                    if let Some(old) = active_vault_play_handle.take() {
+                        vault_bridge::close_stream_handle(old);
+                    }
+                    vault_bridge::revoke_all_streams();
+                    let _ = vault_tx.send(VaultReq::Lock);
+                    state.vault_unlocked = false;
+                    state.vault_busy = None;
+                    state.vault_videos.clear();
+                    pending_vault_import = None;
+                    if let Some(r) = renderer.as_mut() {
+                        for k in vault_thumb_keys.drain() {
+                            r.forget_icon(&k);
+                        }
+                    } else {
+                        vault_thumb_keys.clear();
+                    }
+                    thumb_inflight.retain(|k| !k.starts_with(VAULT_THUMB_PREFIX));
+                    call_java_bool_arg(&vm, activity.as_ref(), "onSetSecureScreen", false);
+                }
+                AppCmd::PromptVaultChangePwd => {
+                    call_java_string(&vm, activity.as_ref(), "onPromptVaultChangePwd", "");
+                }
+                AppCmd::PromptLockLocalVideo { path, title } => {
+                    call_java_two_strings(&vm, activity.as_ref(), "onPromptLockLocalVideo", &path, &title);
+                }
+                AppCmd::PromptVaultItemMenu { id, title } => {
+                    call_java_two_strings(&vm, activity.as_ref(), "onPromptVaultItemActions", &id, &title);
+                }
                 AppCmd::PersistStore => {
                     let _ = std::fs::write(data_dir.join("store.txt"), state.store.to_text());
                 }
@@ -847,7 +1146,11 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
 
                         for tk in needed_thumbs {
                             thumb_inflight.insert(tk.clone());
-                            request_java_thumb(&vm, activity.as_ref(), &tk);
+                            if let Some(id) = tk.strip_prefix(VAULT_THUMB_PREFIX) {
+                                let _ = vault_tx.send(VaultReq::LoadThumbAndInfo { id: id.to_string() });
+                            } else {
+                                request_java_thumb(&vm, activity.as_ref(), &tk);
+                            }
                         }
                         wants_redraw = r.wants_redraw();
                     }
@@ -883,6 +1186,21 @@ fn probe_local_media(playing_key: String, path: String) {
     }
     if sidecar.is_some() || !meta.tracks.is_empty() || !meta.chapters.is_empty() || !meta.fonts.is_empty() {
         send(Msg::MkvProbed { playing_key, meta, sidecar, smb_server: None, file_path: path });
+    }
+}
+
+fn probe_vault_media(playing_key: String, handle: i64) {
+    if let Some(mut vr) = vault_bridge::open_cloned_reader(handle)
+        && let Some(meta) = mkv::probe_mkv(&mut vr)
+        && (!meta.tracks.is_empty() || !meta.chapters.is_empty() || !meta.fonts.is_empty())
+    {
+        send(Msg::MkvProbed {
+            playing_key,
+            meta,
+            sidecar: None,
+            smb_server: None,
+            file_path: format!("vault_handle:{handle}"),
+        });
     }
 }
 
@@ -999,15 +1317,16 @@ fn call_java_float(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, name: &s
     });
 }
 
-fn call_java_play(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, target: &str, resume_ms: i64) {
+fn call_java_play(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, target: &str, title: &str, resume_ms: i64) {
     let Some(a) = act else { return };
     let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let s = env.new_string(target)?;
+        let t = env.new_string(title)?;
         let _ = env.call_method(
             a,
             jni_str!("onPlayMedia"),
-            jni_sig!("(Ljava/lang/String;J)V"),
-            &[JValue::Object(&s), JValue::Long(resume_ms)],
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;J)V"),
+            &[JValue::Object(&s), JValue::Object(&t), JValue::Long(resume_ms)],
         );
         Ok(())
     });
@@ -1041,6 +1360,70 @@ fn call_java_settings(
             jni_sig!("(ZZ)V"),
             &[JValue::Bool(high_refresh_rate), JValue::Bool(auto_pip)],
         );
+        Ok(())
+    });
+}
+
+fn call_java_bool(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, name: &str) -> bool {
+    let Some(a) = act else { return false };
+    let mut res = false;
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let m = jni::strings::JNIString::from(name);
+        res = env.call_method(a, &m, jni_sig!("()Z"), &[])?.z()?;
+        Ok(())
+    });
+    res
+}
+
+fn call_java_bool_arg(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, name: &str, v: bool) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let m = jni::strings::JNIString::from(name);
+        let _ = env.call_method(a, &m, jni_sig!("(Z)V"), &[JValue::Bool(v)]);
+        Ok(())
+    });
+}
+
+fn call_java_string(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, name: &str, s: &str) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let m = jni::strings::JNIString::from(name);
+        let js = env.new_string(s)?;
+        let _ = env.call_method(a, &m, jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&js)]);
+        Ok(())
+    });
+}
+
+fn call_java_two_strings(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, name: &str, a_str: &str, b_str: &str) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let m = jni::strings::JNIString::from(name);
+        let ja = env.new_string(a_str)?;
+        let jb = env.new_string(b_str)?;
+        let _ = env.call_method(a, &m, jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"), &[JValue::Object(&ja), JValue::Object(&jb)]);
+        Ok(())
+    });
+}
+
+fn call_java_prompt_vault_unlock(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, has_bio: bool, err: &str) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let je = env.new_string(err)?;
+        let _ = env.call_method(
+            a,
+            jni_str!("onPromptVaultUnlock"),
+            jni_sig!("(ZLjava/lang/String;)V"),
+            &[JValue::Bool(has_bio), JValue::Object(&je)],
+        );
+        Ok(())
+    });
+}
+
+fn call_java_enroll_bio(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, key: &[u8; 32]) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let jarr = env.byte_array_from_slice(key)?;
+        let _ = env.call_method(a, jni_str!("onEnrollVaultBiometric"), jni_sig!("([B)V"), &[JValue::Object(&jarr)]);
         Ok(())
     });
 }
@@ -1131,6 +1514,88 @@ pub extern "system" fn Java_dev_videors_app_MainActivity_nativeBack<'l>(
     _class: JClass<'l>,
 ) {
     send(Msg::Back);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeAppResume<'l>(
+    _env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) {
+    send(Msg::AppResume);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeAppBackground<'l>(
+    _env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) {
+    send(Msg::AppBackground);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeVaultBioResult<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    kind: jint,
+    key_arr: JByteArray<'l>,
+    msg: JString<'l>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let text: String = if msg.is_null() {
+            String::new()
+        } else {
+            msg.mutf8_chars(env)?.into()
+        };
+        let key = if !key_arr.is_null() {
+            let bytes = env.convert_byte_array(&key_arr)?;
+            if bytes.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&bytes);
+                Some(k)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        send(Msg::VaultBioResult { kind, key, msg: text });
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeVaultSubmit<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    kind: jint,
+    a: JString<'l>,
+    b: JString<'l>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let sa: String = if a.is_null() { String::new() } else { a.mutf8_chars(env)?.into() };
+        let sb: String = if b.is_null() { String::new() } else { b.mutf8_chars(env)?.into() };
+        send(Msg::VaultSubmit { kind, a: sa, b: sb });
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeVaultAction<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    kind: jint,
+    a: JString<'l>,
+    b: JString<'l>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let sa: String = if a.is_null() { String::new() } else { a.mutf8_chars(env)?.into() };
+        let sb: String = if b.is_null() { String::new() } else { b.mutf8_chars(env)?.into() };
+        send(Msg::VaultAction { kind, a: sa, b: sb });
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
 }
 
 #[unsafe(no_mangle)]

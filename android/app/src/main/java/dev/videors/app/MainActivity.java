@@ -3,6 +3,10 @@ package dev.videors.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.app.RemoteAction;
@@ -22,7 +26,13 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
+import android.graphics.drawable.LayerDrawable;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -30,13 +40,18 @@ import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
+import android.media.MediaMetadata;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.MediaScannerConnection;
 import android.media.PlaybackParams;
 import android.media.ThumbnailUtils;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -44,32 +59,49 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
 import android.text.InputType;
 import android.util.Log;
 import android.util.Rational;
 import android.util.Size;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /** Thin Android host for Holo Video (Rust + OpenGL ES 3.0 zero-copy SurfaceTexture + PiP). */
 public class MainActivity extends Activity {
@@ -77,8 +109,21 @@ public class MainActivity extends Activity {
 
     private static final int REQ_PERM = 101;
     private static final int REQ_SUB = 102;
+    private static final int REQ_NOTIF = 103;
     private static final String ACTION_PIP_CTRL = "dev.videors.app.PIP_CTRL";
     private static final String EXTRA_PIP_CODE = "code";
+    private static final String MEDIA_CHANNEL_ID = "holo_video_playback";
+    private static final int MEDIA_NOTIF_ID = 401;
+    private static final String VAULT_BIO_ALIAS = "holo_vault_bio_key_v1";
+    private static final String VAULT_BIO_FILE = "vault_bio.bin";
+    private volatile boolean biometricPromptActive = false;
+    private volatile boolean vaultSecureActive = false;
+    private VaultDataSource activeVaultSource = null;
+    private MediaSession mediaSession;
+    private String pendingPlayTitle = "Holo Video";
+    private String currentTitle = "Holo Video";
+    private float currentSpeed = 1.0f;
+    private boolean notifPermAsked = false;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService bg = Executors.newFixedThreadPool(3);
@@ -268,6 +313,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyRefreshRate();
+        nativeAppResume();
     }
 
     @Override
@@ -305,6 +351,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
+        // Never auto-enter PiP for Private Vault videos!
+        if (isVaultPlayback()) {
+            return;
+        }
         // Auto-enter Picture-in-Picture when pressing Home while video is playing!
         if (autoPipEnabled && mediaActive && mediaPrepared) {
             if (av1Player != null && av1Player.isPlaying()) {
@@ -328,12 +378,22 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        if (!biometricPromptActive && !isInPictureInPictureMode()) {
+            nativeAppBackground();
+        }
         if (!isInPictureInPictureMode()) {
             if (av1Player != null && av1Player.isPlaying()) {
                 av1Player.setPaused(true);
+                updateMediaNotification(false, av1Player.currentPosMs, av1Player.durationMs);
             } else if (player != null && mediaPrepared) {
                 try {
-                    if (player.isPlaying()) player.pause();
+                    if (player.isPlaying()) {
+                        player.pause();
+                        int pos = safePos(player);
+                        int dur = safeDur(player);
+                        updateMediaNotification(false, pos, dur);
+                        nativePlaybackState(false, false, pos, dur, videoW, videoH);
+                    }
                 } catch (IllegalStateException ignored) {}
             }
         }
@@ -344,6 +404,12 @@ public class MainActivity extends Activity {
         main.removeCallbacks(progressTicker);
         try { unregisterReceiver(pipReceiver); } catch (RuntimeException ignored) {}
         releasePlayer();
+        cancelMediaNotification();
+        if (mediaSession != null) {
+            mediaSession.setActive(false);
+            mediaSession.release();
+            mediaSession = null;
+        }
         synchronized (texLock) {
             if (videoSurface != null) { videoSurface.release(); videoSurface = null; }
             if (videoSurfaceTex != null) { videoSurfaceTex.release(); videoSurfaceTex = null; }
@@ -371,9 +437,10 @@ public class MainActivity extends Activity {
         main.post(() -> {
             if (pendingPlayTarget != null) {
                 String t = pendingPlayTarget;
+                String ttl = pendingPlayTitle;
                 long r = pendingResumeMs;
                 pendingPlayTarget = null;
-                startPlaybackOnMain(t, r);
+                startPlaybackOnMain(t, ttl, r);
             } else if (player != null) {
                 synchronized (texLock) {
                     if (videoSurface != null) {
@@ -398,25 +465,33 @@ public class MainActivity extends Activity {
         }
     }
 
-    public void onPlayMedia(String target, long resumeMs) {
-        main.post(() -> startPlaybackOnMain(target, resumeMs));
+    public void onPlayMedia(String target, String title, long resumeMs) {
+        main.post(() -> startPlaybackOnMain(target, title, resumeMs));
     }
 
-    private void startPlaybackOnMain(String target, long resumeMs) {
+    private void startPlaybackOnMain(String target, String title, long resumeMs) {
         synchronized (texLock) {
             if (videoSurface == null) {
                 pendingPlayTarget = target;
+                pendingPlayTitle = (title != null && !title.isEmpty()) ? title : "Holo Video";
                 pendingResumeMs = resumeMs;
                 return;
             }
         }
         releasePlayer();
         currentTarget = target;
+        currentTitle = (title != null && !title.isEmpty()) ? title : "Holo Video";
         currentResumeMs = resumeMs;
+        currentSpeed = 1.0f;
         av1FallbackAttempted = false;
         mediaActive = true;
         mediaPrepared = false;
         nativePlaybackState(false, true, resumeMs, 0, videoW, videoH);
+        if (!isVaultPlayback() && Build.VERSION.SDK_INT >= 33 && !notifPermAsked
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            notifPermAsked = true;
+            requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, REQ_NOTIF);
+        }
 
         try {
             MediaPlayer mp = new MediaPlayer();
@@ -428,7 +503,14 @@ public class MainActivity extends Activity {
             synchronized (texLock) {
                 mp.setSurface(videoSurface);
             }
-            if (target.startsWith("content://") || target.startsWith("file://")) {
+            if (target.startsWith("vault://")) {
+                long h = Long.parseLong(target.substring(8));
+                long cloned = nativeVaultStreamClone(h);
+                if (cloned <= 0) throw new IllegalStateException("Vault locked");
+                VaultDataSource ds = new VaultDataSource(cloned);
+                activeVaultSource = ds;
+                mp.setDataSource(ds);
+            } else if (target.startsWith("content://") || target.startsWith("file://")) {
                 mp.setDataSource(this, Uri.parse(target));
             } else {
                 mp.setDataSource(target);
@@ -463,11 +545,13 @@ public class MainActivity extends Activity {
                 p.start();
                 emitAudioTracks(p);
                 updatePipParams(true);
+                updateMediaNotification(true, safePos(p), safeDur(p));
                 nativePlaybackState(true, false, safePos(p), safeDur(p), videoW, videoH);
                 scheduleProgressTick();
             });
             mp.setOnCompletionListener(p -> {
                 updatePipParams(false);
+                updateMediaNotification(false, safeDur(p), safeDur(p));
                 nativePlaybackState(false, false, safeDur(p), safeDur(p), videoW, videoH);
             });
             mp.setOnErrorListener((p, what, extra) -> {
@@ -530,6 +614,12 @@ public class MainActivity extends Activity {
             try { mp.reset(); } catch (RuntimeException ignored) {}
             try { mp.release(); } catch (RuntimeException ignored) {}
         }
+        VaultDataSource vds = activeVaultSource;
+        activeVaultSource = null;
+        if (vds != null) {
+            vds.close();
+        }
+        cancelMediaNotification();
         updatePipParams(false);
     }
 
@@ -557,10 +647,14 @@ public class MainActivity extends Activity {
             if (av1Player != null) {
                 av1Player.setPaused(true);
                 updatePipParams(false);
+                updateMediaNotification(false, av1Player.currentPosMs, av1Player.durationMs);
             } else if (player != null && mediaPrepared) {
                 try { player.pause(); } catch (RuntimeException ignored) {}
+                int pos = safePos(player);
+                int dur = safeDur(player);
                 updatePipParams(false);
-                nativePlaybackState(false, false, safePos(player), safeDur(player), videoW, videoH);
+                updateMediaNotification(false, pos, dur);
+                nativePlaybackState(false, false, pos, dur, videoW, videoH);
             }
         });
     }
@@ -570,10 +664,14 @@ public class MainActivity extends Activity {
             if (av1Player != null) {
                 av1Player.setPaused(false);
                 updatePipParams(true);
+                updateMediaNotification(true, av1Player.currentPosMs, av1Player.durationMs);
             } else if (player != null && mediaPrepared) {
                 try { player.start(); } catch (RuntimeException ignored) {}
+                int pos = safePos(player);
+                int dur = safeDur(player);
                 updatePipParams(true);
-                nativePlaybackState(true, false, safePos(player), safeDur(player), videoW, videoH);
+                updateMediaNotification(true, pos, dur);
+                nativePlaybackState(true, false, pos, dur, videoW, videoH);
                 scheduleProgressTick();
             }
         });
@@ -585,24 +683,33 @@ public class MainActivity extends Activity {
 
     public void onSeekTo(long ms) {
         main.post(() -> {
+            long targetMs = Math.max(0, ms);
             if (av1Player != null) {
-                av1Player.seekTo(Math.max(0, ms));
+                av1Player.seekTo(targetMs);
+                updateMediaNotification(av1Player.isPlaying(), targetMs, av1Player.durationMs);
             } else if (player != null && mediaPrepared) {
-                seekCompat(player, Math.max(0, ms));
+                seekCompat(player, targetMs);
+                boolean playing = safeIsPlaying(player);
+                int dur = safeDur(player);
+                updateMediaNotification(playing, targetMs, dur);
+                nativePlaybackState(playing, false, targetMs, dur, videoW, videoH);
             }
         });
     }
 
     public void onSetSpeed(float speed) {
         main.post(() -> {
+            currentSpeed = Math.max(0.25f, Math.min(4.0f, speed));
             if (av1Player != null) {
                 av1Player.setSpeed(speed);
+                updateMediaNotification(av1Player.isPlaying(), av1Player.currentPosMs, av1Player.durationMs);
             } else if (player != null && mediaPrepared) {
                 try {
                     PlaybackParams pp = player.getPlaybackParams();
                     pp.setSpeed(speed);
                     player.setPlaybackParams(pp);
                 } catch (RuntimeException ignored) {}
+                updateMediaNotification(safeIsPlaying(player), safePos(player), safeDur(player));
             }
         });
     }
@@ -787,6 +894,146 @@ public class MainActivity extends Activity {
         return new RemoteAction(Icon.createWithResource(this, iconRes), title, title, pi);
     }
 
+    // --- MediaSession + Android Media Notification (disabled for Private Vault) ---
+
+    private boolean isVaultPlayback() {
+        return currentTarget != null && currentTarget.startsWith("vault://");
+    }
+
+    private PendingIntent makeMediaCtrlIntent(int code, int reqCode) {
+        Intent i = new Intent(ACTION_PIP_CTRL).setPackage(getPackageName()).putExtra(EXTRA_PIP_CODE, code);
+        return PendingIntent.getBroadcast(this, reqCode, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private void ensureMediaSession() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null && Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(MEDIA_CHANNEL_ID) == null) {
+            NotificationChannel ch = new NotificationChannel(
+                    MEDIA_CHANNEL_ID, "Video Playback", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Playback controls for Holo Video");
+            ch.setShowBadge(false);
+            ch.setSound(null, null);
+            nm.createNotificationChannel(ch);
+        }
+        if (mediaSession == null) {
+            mediaSession = new MediaSession(this, "HoloVideo");
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() { onResumePlayer(); }
+                @Override public void onPause() { onPausePlayer(); }
+                @Override public void onSeekTo(long pos) { MainActivity.this.onSeekTo(pos); }
+                @Override public void onRewind() { nativePipAction(-1); }
+                @Override public void onFastForward() { nativePipAction(1); }
+                @Override public void onSkipToPrevious() { nativePipAction(-1); }
+                @Override public void onSkipToNext() { nativePipAction(1); }
+                @Override public void onCustomAction(String action, Bundle extras) {
+                    if ("rew".equals(action)) nativePipAction(-1);
+                    else if ("ff".equals(action)) nativePipAction(1);
+                }
+                @Override public void onStop() {
+                    onPausePlayer();
+                    cancelMediaNotification();
+                }
+            }, main);
+        }
+    }
+
+    private void updateMediaNotification(boolean playing, long posMs, long durMs) {
+        if (!mediaActive || isVaultPlayback()) {
+            cancelMediaNotification();
+            return;
+        }
+        try {
+            ensureMediaSession();
+            String title = (currentTitle != null && !currentTitle.isEmpty()) ? currentTitle : "Holo Video";
+            long safeDur = Math.max(0L, durMs);
+            long safePos = Math.max(0L, posMs);
+
+            MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, "Holo Video");
+            if (safeDur > 0) {
+                meta.putLong(MediaMetadata.METADATA_KEY_DURATION, safeDur);
+            }
+            mediaSession.setMetadata(meta.build());
+
+            long actions = PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_REWIND
+                    | PlaybackState.ACTION_FAST_FORWARD
+                    | PlaybackState.ACTION_STOP;
+            if (safeDur > 0) {
+                actions |= PlaybackState.ACTION_SEEK_TO;
+            }
+            PlaybackState.Builder ps = new PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(
+                            playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                            safePos,
+                            playing ? currentSpeed : 0f
+                    )
+                    .addCustomAction("rew", "Rewind", android.R.drawable.ic_media_rew)
+                    .addCustomAction("ff", "Forward", android.R.drawable.ic_media_ff);
+            mediaSession.setPlaybackState(ps.build());
+            mediaSession.setActive(true);
+
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+
+            Intent open = new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent contentPi = PendingIntent.getActivity(this, 210, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            mediaSession.setSessionActivity(contentPi);
+
+            Notification.Action rewAct = new Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_rew),
+                    "Rewind", makeMediaCtrlIntent(-1, 211)).build();
+            Notification.Action ppAct = new Notification.Action.Builder(
+                    Icon.createWithResource(this, playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play),
+                    playing ? "Pause" : "Play", makeMediaCtrlIntent(0, 212)).build();
+            Notification.Action ffAct = new Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_ff),
+                    "Forward", makeMediaCtrlIntent(1, 213)).build();
+
+            Notification.Builder nb = (Build.VERSION.SDK_INT >= 26)
+                    ? new Notification.Builder(this, MEDIA_CHANNEL_ID)
+                    : new Notification.Builder(this);
+            nb.setSmallIcon(android.R.drawable.ic_media_play)
+              .setContentTitle(title)
+              .setContentText("Holo Video")
+              .setContentIntent(contentPi)
+              .setVisibility(Notification.VISIBILITY_PUBLIC)
+              .setOngoing(playing)
+              .setOnlyAlertOnce(true)
+              .addAction(rewAct)
+              .addAction(ppAct)
+              .addAction(ffAct)
+              .setStyle(new Notification.MediaStyle()
+                      .setMediaSession(mediaSession.getSessionToken())
+                      .setShowActionsInCompactView(0, 1, 2));
+
+            nm.notify(MEDIA_NOTIF_ID, nb.build());
+        } catch (RuntimeException e) {
+            Log.w("VideoRs", "Media notification error: " + e.getMessage());
+        }
+    }
+
+    private void cancelMediaNotification() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(MEDIA_NOTIF_ID);
+        } catch (RuntimeException ignored) {}
+        if (mediaSession != null) {
+            try { mediaSession.setActive(false); } catch (RuntimeException ignored) {}
+        }
+    }
+
     public void finishActivity() {
         main.post(this::finish);
     }
@@ -827,6 +1074,12 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_PERM) {
             onRefreshLocal();
+        } else if (requestCode == REQ_NOTIF && mediaActive && mediaPrepared && !isVaultPlayback()) {
+            if (av1Player != null) {
+                updateMediaNotification(av1Player.isPlaying(), av1Player.currentPosMs, av1Player.durationMs);
+            } else if (player != null) {
+                updateMediaNotification(safeIsPlaying(player), safePos(player), safeDur(player));
+            }
         }
     }
 
@@ -1112,12 +1365,18 @@ public class MainActivity extends Activity {
             av1Player = new Av1FallbackPlayer(target, fw, fh, fd, resumeMs);
             av1Player.start();
             updatePipParams(true);
+            updateMediaNotification(true, av1Player.initialResumeMs, fd);
             nativeToast("AV1 GPU+rav1d (" + fw + "x" + fh + ")");
         });
     }
 
     private void setExtractorSource(MediaExtractor ex, String target) throws Exception {
-        if (target.startsWith("content://") || target.startsWith("file://")) {
+        if (target.startsWith("vault://")) {
+            long h = Long.parseLong(target.substring(8));
+            long cloned = nativeVaultStreamClone(h);
+            if (cloned <= 0) throw new IllegalStateException("Vault locked");
+            ex.setDataSource(new VaultDataSource(cloned));
+        } else if (target.startsWith("content://") || target.startsWith("file://")) {
             ex.setDataSource(this, Uri.parse(target), null);
         } else {
             ex.setDataSource(target);
@@ -1277,6 +1536,7 @@ public class MainActivity extends Activity {
                 long ptsUs = nativeAv1PeekPts(30);
                 if (ptsUs < 0) {
                     if (decodeEof) {
+                        main.post(() -> updateMediaNotification(false, durationMs, durationMs));
                         nativePlaybackState(false, false, durationMs, durationMs, width, height);
                         break;
                     }
@@ -1445,6 +1705,759 @@ public class MainActivity extends Activity {
         }
     }
 
+    // --- Shared Private Vault (.HoloVault): Storage, FLAG_SECURE, Hardware TEE Biometrics & Dialogs ---
+
+    public boolean hasAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public void onRequestAllFilesAccess() {
+        main.post(() -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (RuntimeException e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (RuntimeException ignored) {}
+                }
+            } else {
+                requestPermissions(new String[] {
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                }, REQ_PERM);
+            }
+        });
+    }
+
+    public void onSetSecureScreen(boolean secure) {
+        vaultSecureActive = secure;
+        main.post(() -> {
+            if (secure) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                if (isVaultPlayback()) {
+                    cancelMediaNotification();
+                }
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
+    }
+
+    public boolean canUseBiometrics() {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            BiometricManager bm = getSystemService(BiometricManager.class);
+            return bm != null && bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_FINGERPRINT);
+    }
+
+    public boolean hasVaultBiometric() {
+        return canUseBiometrics() && new File(getFilesDir(), VAULT_BIO_FILE).isFile();
+    }
+
+    public void clearVaultBiometric() {
+        File f = new File(getFilesDir(), VAULT_BIO_FILE);
+        if (f.exists()) f.delete();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(VAULT_BIO_ALIAS)) ks.deleteEntry(VAULT_BIO_ALIAS);
+        } catch (Exception ignored) {}
+    }
+
+    private SecretKey getOrCreateBioKey(boolean recreate) throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (recreate && ks.containsAlias(VAULT_BIO_ALIAS)) {
+            ks.deleteEntry(VAULT_BIO_ALIAS);
+        }
+        if (ks.containsAlias(VAULT_BIO_ALIAS)) {
+            return (SecretKey) ks.getKey(VAULT_BIO_ALIAS, null);
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(
+                VAULT_BIO_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(true)
+                .setInvalidatedByBiometricEnrollment(true);
+        if (Build.VERSION.SDK_INT >= 30) {
+            spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG);
+        }
+        kg.init(spec.build());
+        return kg.generateKey();
+    }
+
+    public void onEnrollVaultBiometric(byte[] masterKey32) {
+        if (Build.VERSION.SDK_INT < 28 || masterKey32 == null || masterKey32.length != 32 || !canUseBiometrics()) {
+            nativeVaultBioResult(0, null, "");
+            return;
+        }
+        final byte[] keyCopy = Arrays.copyOf(masterKey32, 32);
+        main.post(() -> {
+            try {
+                SecretKey sk = getOrCreateBioKey(true);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, sk);
+
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Enable Fingerprint Unlock")
+                        .setSubtitle("Lock your Private Vault key in hardware TEE")
+                        .setNegativeButton("Skip", getMainExecutor(), (d, w) -> {
+                            Arrays.fill(keyCopy, (byte) 0);
+                            biometricPromptActive = false;
+                            nativeVaultBioResult(0, null, "");
+                        })
+                        .build();
+                biometricPromptActive = true;
+                prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
+                        getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult res) {
+                                biometricPromptActive = false;
+                                try {
+                                    Cipher c = res.getCryptoObject().getCipher();
+                                    byte[] iv = c.getIV();
+                                    byte[] ct = c.doFinal(keyCopy);
+                                    File tmp = new File(getFilesDir(), VAULT_BIO_FILE + ".tmp");
+                                    File dst = new File(getFilesDir(), VAULT_BIO_FILE);
+                                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                        fos.write(iv.length);
+                                        fos.write(iv);
+                                        fos.write(ct);
+                                    }
+                                    tmp.renameTo(dst);
+                                    nativeVaultBioResult(1, null, "");
+                                } catch (Exception e) {
+                                    nativeVaultBioResult(0, null, "Fingerprint setup failed");
+                                } finally {
+                                    Arrays.fill(keyCopy, (byte) 0);
+                                }
+                            }
+                            @Override
+                            public void onAuthenticationError(int code, CharSequence err) {
+                                biometricPromptActive = false;
+                                Arrays.fill(keyCopy, (byte) 0);
+                                nativeVaultBioResult(0, null, err != null ? err.toString() : "");
+                            }
+                        });
+            } catch (Exception e) {
+                biometricPromptActive = false;
+                Arrays.fill(keyCopy, (byte) 0);
+                nativeVaultBioResult(0, null, "");
+            }
+        });
+    }
+
+    public void onUnlockVaultBiometric() {
+        if (Build.VERSION.SDK_INT < 28 || !hasVaultBiometric()) {
+            nativeVaultBioResult(3, null, "");
+            return;
+        }
+        main.post(() -> {
+            try {
+                File f = new File(getFilesDir(), VAULT_BIO_FILE);
+                byte[] all;
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    all = fis.readAllBytes();
+                }
+                if (all.length < 1 + 12 + 32 + 16) {
+                    clearVaultBiometric();
+                    nativeVaultBioResult(3, null, "");
+                    return;
+                }
+                int ivLen = all[0] & 0xFF;
+                byte[] iv = Arrays.copyOfRange(all, 1, 1 + ivLen);
+                byte[] ct = Arrays.copyOfRange(all, 1 + ivLen, all.length);
+
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                SecretKey sk = (SecretKey) ks.getKey(VAULT_BIO_ALIAS, null);
+                if (sk == null) {
+                    clearVaultBiometric();
+                    nativeVaultBioResult(3, null, "");
+                    return;
+                }
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
+
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Unlock Private Vault")
+                        .setSubtitle("Scan your fingerprint to watch private videos")
+                        .setNegativeButton("Use Password", getMainExecutor(), (d, w) -> {
+                            biometricPromptActive = false;
+                            nativeVaultBioResult(3, null, "");
+                        })
+                        .build();
+                biometricPromptActive = true;
+                prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
+                        getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult res) {
+                                biometricPromptActive = false;
+                                byte[] raw = null;
+                                try {
+                                    raw = res.getCryptoObject().getCipher().doFinal(ct);
+                                    nativeVaultBioResult(2, raw, "");
+                                } catch (Exception e) {
+                                    nativeVaultBioResult(3, null, "Unlock with vault password");
+                                } finally {
+                                    if (raw != null) Arrays.fill(raw, (byte) 0);
+                                }
+                            }
+                            @Override
+                            public void onAuthenticationError(int code, CharSequence err) {
+                                biometricPromptActive = false;
+                                if (code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED
+                                        || code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                                    nativeVaultBioResult(0, null, "");
+                                } else {
+                                    nativeVaultBioResult(3, null, err != null ? err.toString() : "");
+                                }
+                            }
+                        });
+            } catch (KeyPermanentlyInvalidatedException e) {
+                biometricPromptActive = false;
+                clearVaultBiometric();
+                nativeVaultBioResult(3, null, "Biometrics changed — enter vault password");
+            } catch (Exception e) {
+                biometricPromptActive = false;
+                nativeVaultBioResult(3, null, "");
+            }
+        });
+    }
+
+    /** Decode a 16:9 center-cropped square RGBA thumbnail directly from VaultDataSource (zero temp files). */
+    public byte[] onVaultThumbFromStream(long handle, int size) {
+        if (handle <= 0 || size <= 0) return null;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        VaultDataSource ds = new VaultDataSource(handle);
+        Bitmap src = null, dst = null;
+        try {
+            mmr.setDataSource(ds);
+            src = mmr.getFrameAtTime(1_000_000);
+            if (src == null) src = mmr.getFrameAtTime(-1);
+            if (src == null) return null;
+            dst = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(dst);
+            int sw = src.getWidth(), sh = src.getHeight();
+            float targetAr = 16f / 9f;
+            float srcAr = sw / Math.max(1f, (float) sh);
+            Rect srcRect;
+            if (srcAr > targetAr) {
+                int cw = Math.round(sh * targetAr);
+                int cx = (sw - cw) / 2;
+                srcRect = new Rect(cx, 0, cx + cw, sh);
+            } else {
+                int ch = Math.round(sw / targetAr);
+                int cy = (sh - ch) / 2;
+                srcRect = new Rect(0, cy, sw, cy + ch);
+            }
+            c.drawBitmap(src, srcRect, new Rect(0, 0, size, size), new Paint(Paint.FILTER_BITMAP_FLAG));
+            ByteBuffer buf = ByteBuffer.allocate(size * size * 4);
+            dst.copyPixelsToBuffer(buf);
+            return buf.array();
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+            ds.close();
+            if (src != null) src.recycle();
+            if (dst != null) dst.recycle();
+        }
+    }
+
+    /** Probe [durationMs, width, height] from an encrypted Vault video stream. */
+    public long[] onVaultVideoInfo(long handle) {
+        if (handle <= 0) return new long[] {0, 0, 0};
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        VaultDataSource ds = new VaultDataSource(handle);
+        try {
+            mmr.setDataSource(ds);
+            long dur = 0, w = 0, h = 0;
+            String s = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (s != null) dur = Long.parseLong(s);
+            s = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+            if (s != null) w = Long.parseLong(s);
+            s = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+            if (s != null) h = Long.parseLong(s);
+            return new long[] {dur, w, h};
+        } catch (Exception e) {
+            return new long[] {0, 0, 0};
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+            ds.close();
+        }
+    }
+
+    public boolean onDeleteLocalVideo(String path) {
+        if (path == null || path.isEmpty()) return false;
+        boolean ok = false;
+        File f = new File(path);
+        if (f.exists()) ok = f.delete();
+        try {
+            getContentResolver().delete(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    MediaStore.MediaColumns.DATA + "=?", new String[] { path });
+        } catch (RuntimeException ignored) {}
+        MediaScannerConnection.scanFile(this, new String[] { path }, null, null);
+        return ok;
+    }
+
+    public void onScanFile(String path) {
+        if (path != null && !path.isEmpty()) {
+            MediaScannerConnection.scanFile(this, new String[] { path }, null, null);
+        }
+    }
+
+    // --- Pure Dark Holo Dialog Builder (sharp 2dp corners, #33B5E5 accent bar, flat Holo buttons) ---
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private android.graphics.drawable.Drawable holoInputBg(boolean focused) {
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(0xFF121212);
+        fill.setCornerRadius(dp(2));
+        GradientDrawable line = new GradientDrawable();
+        line.setColor(focused ? 0xFF33B5E5 : 0xFF4A4A4A);
+        LayerDrawable ld = new LayerDrawable(new android.graphics.drawable.Drawable[] { fill, line });
+        ld.setLayerInset(1, 0, dp(42), 0, 0);
+        return ld;
+    }
+
+    private EditText makeHoloPwdField(String hint) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(0xFF8A8A8A);
+        et.setTextColor(0xFFFFFFFF);
+        et.setTextSize(15f);
+        et.setSingleLine(true);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        et.setTypeface(Typeface.SANS_SERIF);
+        et.setBackground(holoInputBg(false));
+        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+        et.setMinimumHeight(dp(44));
+        et.setOnFocusChangeListener((v, hasFocus) -> et.setBackground(holoInputBg(hasFocus)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        lp.topMargin = dp(10);
+        et.setLayoutParams(lp);
+        return et;
+    }
+
+    private TextView makeErrorView(String initial) {
+        TextView tv = new TextView(this);
+        tv.setTextColor(0xFFFF6B6B);
+        tv.setTextSize(13f);
+        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        tv.setLayoutParams(lp);
+        if (initial != null && !initial.isEmpty()) {
+            tv.setText(initial);
+            tv.setVisibility(View.VISIBLE);
+        } else {
+            tv.setVisibility(View.GONE);
+        }
+        return tv;
+    }
+
+    private TextView makeHoloFooterBtn(String label, int color, View.OnClickListener onClick) {
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextColor(color);
+        btn.setTextSize(13.5f);
+        btn.setLetterSpacing(0.06f);
+        btn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        btn.setOnClickListener(onClick);
+        btn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1f));
+        return btn;
+    }
+
+    private View makeDivider(int widthPx, int heightPx, int color) {
+        View v = new View(this);
+        v.setBackgroundColor(color);
+        v.setLayoutParams(new LinearLayout.LayoutParams(widthPx, heightPx));
+        return v;
+    }
+
+    private Dialog showHoloDialog(
+            String title,
+            int accentColor,
+            View headerRight,
+            View bodyView,
+            String cancelLabel,
+            String okLabel,
+            Runnable onOk,
+            boolean withKeyboard) {
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF1E1E1E);
+        bg.setCornerRadius(dp(2));
+        bg.setStroke(dp(1), 0xFF3A3A3A);
+        root.setBackground(bg);
+
+        // Header row: uppercase Holo Blue title + optional SHOW/HIDE toggle
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.setPadding(dp(18), dp(14), dp(14), dp(12));
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(accentColor);
+        titleTv.setTextSize(14f);
+        titleTv.setLetterSpacing(0.06f);
+        titleTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(titleTv);
+        if (headerRight != null) hdr.addView(headerRight);
+        root.addView(hdr);
+
+        // 2dp Holo Blue rule under header
+        root.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(2), accentColor));
+
+        // Scrollable body (so landscape + keyboard NEVER clips any field or error)
+        ScrollView sv = new ScrollView(this);
+        sv.addView(bodyView);
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Flat Holo button bar
+        if (cancelLabel != null || okLabel != null) {
+            root.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(1), 0xFF3A3A3A));
+            LinearLayout bar = new LinearLayout(this);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            if (cancelLabel != null) {
+                bar.addView(makeHoloFooterBtn(cancelLabel, 0xFFFFFFFF, v -> dlg.dismiss()));
+            }
+            if (cancelLabel != null && okLabel != null) {
+                bar.addView(makeDivider(dp(1), dp(48), 0xFF3A3A3A));
+            }
+            if (okLabel != null) {
+                bar.addView(makeHoloFooterBtn(okLabel, accentColor, v -> {
+                    if (onOk != null) onOk.run();
+                }));
+            }
+            root.addView(bar);
+        }
+
+        dlg.setContentView(root);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            if (vaultSecureActive) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int targetW = Math.min(screenW - dp(32), dp(380));
+            win.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT);
+            win.setDimAmount(0.72f);
+            if (withKeyboard) {
+                WindowManager.LayoutParams wlp = win.getAttributes();
+                wlp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                wlp.y = dp(52);
+                win.setAttributes(wlp);
+                win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                        | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            }
+        }
+        dlg.show();
+        return dlg;
+    }
+
+    private TextView makeShowToggle(EditText... fields) {
+        TextView tv = new TextView(this);
+        tv.setText("SHOW");
+        tv.setTextColor(0xFF9E9E9E);
+        tv.setTextSize(11.5f);
+        tv.setLetterSpacing(0.06f);
+        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        tv.setPadding(dp(10), dp(4), dp(4), dp(4));
+        final boolean[] shown = { false };
+        tv.setOnClickListener(v -> {
+            shown[0] = !shown[0];
+            tv.setText(shown[0] ? "HIDE" : "SHOW");
+            tv.setTextColor(shown[0] ? 0xFF33B5E5 : 0xFF9E9E9E);
+            int t = shown[0]
+                    ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                    : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            for (EditText f : fields) {
+                f.setInputType(t);
+                f.setTypeface(Typeface.SANS_SERIF);
+                f.setSelection(f.getText().length());
+            }
+        });
+        return tv;
+    }
+
+    public void onPromptVaultSetup(String errorMsg) {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(18), dp(14), dp(18), dp(16));
+
+            TextView sub = new TextView(this);
+            sub.setText("Shared encrypted vault across Holo Files, Gallery & Video");
+            sub.setTextColor(0xFF9E9E9E);
+            sub.setTextSize(12.5f);
+            box.addView(sub);
+
+            EditText p1 = makeHoloPwdField("Vault password (min 4 chars)");
+            EditText p2 = makeHoloPwdField("Confirm password");
+            TextView err = makeErrorView(errorMsg);
+            box.addView(p1);
+            box.addView(p2);
+            box.addView(err);
+
+            final Dialog[] ref = new Dialog[1];
+            ref[0] = showHoloDialog(
+                    "CREATE PRIVATE VAULT",
+                    0xFF33B5E5,
+                    makeShowToggle(p1, p2),
+                    box,
+                    "CANCEL",
+                    "CREATE",
+                    () -> {
+                        String a = p1.getText().toString();
+                        String b = p2.getText().toString();
+                        if (a.length() < 4) {
+                            err.setText("Password must be at least 4 characters");
+                            err.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (!a.equals(b)) {
+                            err.setText("Passwords do not match");
+                            err.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (ref[0] != null) ref[0].dismiss();
+                        nativeVaultSubmit(1, a, "");
+                    },
+                    true);
+            p1.requestFocus();
+        });
+    }
+
+    public void onPromptVaultUnlock(boolean hasBio, String errorMsg) {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(18), dp(14), dp(18), dp(16));
+
+            TextView sub = new TextView(this);
+            sub.setText("Enter your shared vault password");
+            sub.setTextColor(0xFF9E9E9E);
+            sub.setTextSize(12.5f);
+            box.addView(sub);
+
+            EditText p1 = makeHoloPwdField("Vault password");
+            TextView err = makeErrorView(errorMsg);
+            box.addView(p1);
+            box.addView(err);
+
+            final Dialog[] ref = new Dialog[1];
+            if (hasBio) {
+                TextView bioBtn = new TextView(this);
+                bioBtn.setText("UNLOCK WITH FINGERPRINT");
+                bioBtn.setTextColor(0xFF33B5E5);
+                bioBtn.setTextSize(12.5f);
+                bioBtn.setLetterSpacing(0.06f);
+                bioBtn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+                bioBtn.setGravity(Gravity.CENTER);
+                GradientDrawable bioBg = new GradientDrawable();
+                bioBg.setColor(0x2433B5E5);
+                bioBg.setCornerRadius(dp(2));
+                bioBg.setStroke(dp(1), 0xFF33B5E5);
+                bioBtn.setBackground(bioBg);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+                blp.topMargin = dp(14);
+                bioBtn.setLayoutParams(blp);
+                bioBtn.setOnClickListener(v -> {
+                    if (ref[0] != null) ref[0].dismiss();
+                    onUnlockVaultBiometric();
+                });
+                box.addView(bioBtn);
+            }
+
+            ref[0] = showHoloDialog(
+                    "UNLOCK PRIVATE VAULT",
+                    0xFF33B5E5,
+                    makeShowToggle(p1),
+                    box,
+                    "CANCEL",
+                    "UNLOCK",
+                    () -> {
+                        String a = p1.getText().toString();
+                        if (a.isEmpty()) {
+                            err.setText("Enter your vault password");
+                            err.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (ref[0] != null) ref[0].dismiss();
+                        nativeVaultSubmit(2, a, "");
+                    },
+                    true);
+            p1.requestFocus();
+        });
+    }
+
+    public void onPromptVaultChangePwd(String errorMsg) {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(18), dp(14), dp(18), dp(16));
+
+            EditText oldP = makeHoloPwdField("Current password");
+            EditText newP = makeHoloPwdField("New password (min 4 chars)");
+            EditText cfmP = makeHoloPwdField("Confirm new password");
+            TextView err = makeErrorView(errorMsg);
+            box.addView(oldP);
+            box.addView(newP);
+            box.addView(cfmP);
+            box.addView(err);
+
+            final Dialog[] ref = new Dialog[1];
+            ref[0] = showHoloDialog(
+                    "CHANGE VAULT PASSWORD",
+                    0xFF33B5E5,
+                    makeShowToggle(oldP, newP, cfmP),
+                    box,
+                    "CANCEL",
+                    "UPDATE",
+                    () -> {
+                        String o = oldP.getText().toString();
+                        String n = newP.getText().toString();
+                        String c = cfmP.getText().toString();
+                        if (o.isEmpty()) {
+                            err.setText("Enter your current password");
+                            err.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (n.length() < 4) {
+                            err.setText("New password must be at least 4 characters");
+                            err.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (!n.equals(c)) {
+                            err.setText("New passwords do not match");
+                            err.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (ref[0] != null) ref[0].dismiss();
+                        nativeVaultSubmit(3, o, n);
+                    },
+                    true);
+            oldP.requestFocus();
+        });
+    }
+
+    public void onPromptLockLocalVideo(String path, String title) {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(18), dp(16), dp(18), dp(18));
+            TextView msg = new TextView(this);
+            msg.setText("Encrypt \"" + title + "\" into Private Vault and remove it from public storage?");
+            msg.setTextColor(0xFFE0E0E0);
+            msg.setTextSize(14f);
+            box.addView(msg);
+
+            final Dialog[] ref = new Dialog[1];
+            ref[0] = showHoloDialog(
+                    "MOVE TO PRIVATE VAULT",
+                    0xFF33B5E5,
+                    null,
+                    box,
+                    "CANCEL",
+                    "LOCK IN VAULT",
+                    () -> {
+                        if (ref[0] != null) ref[0].dismiss();
+                        nativeVaultAction(1, path, title);
+                    },
+                    false);
+        });
+    }
+
+    public void onPromptVaultItemActions(String id, String title) {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+
+            final Dialog[] ref = new Dialog[1];
+            String[] labels = { "Play", "Restore to Device", "Delete Forever" };
+            int[] colors = { 0xFFFFFFFF, 0xFF33B5E5, 0xFFFF6B6B };
+            for (int i = 0; i < labels.length; i++) {
+                final int idx = i;
+                if (i > 0) box.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(1), 0xFF2E2E2E));
+                TextView row = new TextView(this);
+                row.setText(labels[i]);
+                row.setTextColor(colors[i]);
+                row.setTextSize(15f);
+                row.setPadding(dp(18), dp(14), dp(18), dp(14));
+                row.setOnClickListener(v -> {
+                    if (ref[0] != null) ref[0].dismiss();
+                    if (idx == 0) {
+                        nativeVaultAction(2, id, title);
+                    } else if (idx == 1) {
+                        nativeVaultAction(3, id, title);
+                    } else {
+                        LinearLayout cbox = new LinearLayout(this);
+                        cbox.setOrientation(LinearLayout.VERTICAL);
+                        cbox.setPadding(dp(18), dp(16), dp(18), dp(18));
+                        TextView cm = new TextView(this);
+                        cm.setText("Permanently delete \"" + title + "\" from Private Vault? This cannot be undone.");
+                        cm.setTextColor(0xFFE0E0E0);
+                        cm.setTextSize(14f);
+                        cbox.addView(cm);
+                        final Dialog[] cref = new Dialog[1];
+                        cref[0] = showHoloDialog(
+                                "DELETE FOREVER",
+                                0xFFFF6B6B,
+                                null,
+                                cbox,
+                                "CANCEL",
+                                "DELETE",
+                                () -> {
+                                    if (cref[0] != null) cref[0].dismiss();
+                                    nativeVaultAction(4, id, title);
+                                },
+                                false);
+                    }
+                });
+                box.addView(row);
+            }
+
+            ref[0] = showHoloDialog(
+                    title.toUpperCase(),
+                    0xFF33B5E5,
+                    null,
+                    box,
+                    "CANCEL",
+                    null,
+                    null,
+                    false);
+        });
+    }
+
     // --- Native methods ---
     public static native void nativeInit(MainActivity activity, String dataDir, float density);
     public static native void nativeSurfaceReady(Surface surface);
@@ -1453,6 +2466,8 @@ public class MainActivity extends Activity {
     public static native void nativeTouch(int kind, float x, float y);
     public static native void nativePinch(int phase, float scale, float midX, float midY);
     public static native void nativeBack();
+    public static native void nativeAppResume();
+    public static native void nativeAppBackground();
     public static native void nativeVideoFrame();
     public static native void nativePlaybackState(boolean playing, boolean buffering, long posMs, long durMs, int vidW, int vidH);
     public static native void nativeSetAudioTracks(String packed, int selected);
@@ -1465,6 +2480,13 @@ public class MainActivity extends Activity {
     public static native void nativePipChanged(boolean inPip);
     public static native void nativePipAction(int code);
     public static native void nativeToast(String msg);
+    public static native void nativeVaultBioResult(int kind, byte[] key32, String msg);
+    public static native void nativeVaultSubmit(int kind, String a, String b);
+    public static native void nativeVaultAction(int kind, String a, String b);
+    public static native long nativeVaultStreamSize(long handle);
+    public static native int nativeVaultStreamReadAt(long handle, long pos, byte[] buf, int offset, int size);
+    public static native long nativeVaultStreamClone(long handle);
+    public static native void nativeVaultStreamClose(long handle);
     public static native boolean nativeAv1Open(int width, int height);
     public static native int nativeAv1Feed(ByteBuffer directBuf, int len, long ptsUs);
     public static native int nativeAv1Drain();
