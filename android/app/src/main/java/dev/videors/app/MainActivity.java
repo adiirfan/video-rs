@@ -2684,7 +2684,12 @@ public class MainActivity extends Activity {
         });
     }
 
+    public void onCheckForUpdates() {
+        main.post(() -> Updater.onTap(this, (sub, badge, toast) -> nativeUpdateStatus(sub, badge, toast)));
+    }
+
     // --- Native methods ---
+    public static native void nativeUpdateStatus(String subtitle, String badge, String toast);
     public static native void nativeInit(MainActivity activity, String dataDir, float density);
     public static native void nativeSurfaceReady(Surface surface);
     public static native void nativeSurfaceDestroyed();

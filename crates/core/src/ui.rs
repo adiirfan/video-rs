@@ -120,6 +120,7 @@ pub enum AppCmd {
     PromptVaultItemMenu { id: String, title: String },
     SyncSettings,
     PersistStore,
+    CheckForUpdates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,8 @@ pub struct AppState {
     pinch_active: bool,
     pinch_anchor_scale: f32,
     pub pinch_visual_scale: f32,
+    pub update_status: String,
+    pub update_badge: String,
 }
 
 impl AppState {
@@ -293,6 +296,8 @@ impl AppState {
             pinch_active: false,
             pinch_anchor_scale: 1.0,
             pinch_visual_scale: 1.0,
+            update_status: String::new(),
+            update_badge: String::new(),
         }
     }
 
@@ -575,8 +580,19 @@ impl AppState {
             },
             SettingRow::Header("ABOUT"),
             SettingRow::Item {
+                id: "updates",
+                title: "Check for updates",
+                subtitle: "Holo Video v0.3.2 · adiirfan/video-rs (GitHub Releases)",
+                value: if self.update_badge.is_empty() {
+                    "CHECK".into()
+                } else {
+                    self.update_badge.clone()
+                },
+                active: true,
+            },
+            SettingRow::Item {
                 id: "about",
-                title: "Holo Video v0.3.1",
+                title: "Holo Video v0.3.2",
                 subtitle: "Pure-Rust OpenGL ES 3.0 · rav1d Hybrid GPU CDEF",
                 value: "RUST".into(),
                 active: true,
@@ -1118,6 +1134,20 @@ impl AppState {
         cmds
     }
 
+    pub fn touch_cancel(&mut self) -> Vec<AppCmd> {
+        let mut cmds = Vec::new();
+        self.pointer_down = false;
+        self.drag = DragKind::None;
+        self.stopped_fling_on_down = false;
+        self.scroll_samples.clear();
+        if self.speed_boosted {
+            self.speed_boosted = false;
+            self.gesture_hud = None;
+            cmds.push(AppCmd::SetSpeed(self.speed));
+        }
+        cmds
+    }
+
     pub fn touch_up(&mut self, x: f32, y: f32, w: f32, h: f32, d: f32, top_ins: f32, bot_ins: f32, now: Instant) -> Vec<AppCmd> {
         let mut cmds = Vec::new();
         self.pointer_down = false;
@@ -1168,6 +1198,10 @@ impl AppState {
         }
         if self.stopped_fling_on_down {
             self.stopped_fling_on_down = false;
+            return cmds;
+        }
+        // Ignore horizontal drags / edge swipes so they never fire an accidental tap
+        if (x - self.down_x).hypot(y - self.down_y) > 14.0 * d {
             return cmds;
         }
 
@@ -1675,7 +1709,11 @@ impl AppState {
                             self.store.resume.clear();
                             Some(format!("Cleared {n} saved resume item(s)"))
                         }
-                        "about" => Some("Holo Video v0.3.1 · Pure-Rust GPU Player".into()),
+                        "updates" => {
+                            cmds.push(AppCmd::CheckForUpdates);
+                            None
+                        }
+                        "about" => Some("Holo Video v0.3.2 · Pure-Rust GPU Player".into()),
                         _ => None,
                     };
                     if let Some(m) = msg {
@@ -2126,5 +2164,38 @@ mod tests {
         let cmds = st.replay_current(now);
         assert!(!st.playback_completed);
         assert!(matches!(cmds.first(), Some(AppCmd::Replay)));
+    }
+
+    #[test]
+    fn swipe_back_cancel_and_horizontal_drag_do_not_open_video() {
+        let mut st = AppState::new(LocalStore::default());
+        st.local_videos.push(VideoItem {
+            id: "1".into(),
+            title: "Clip".into(),
+            folder: "Movies".into(),
+            path: "/sdcard/Movies/clip.mp4".into(),
+            content_uri: "content://media/external/video/media/1".into(),
+            size_bytes: 1_000_000,
+            duration_ms: 12_000,
+            width: 1920,
+            height: 1080,
+            is_smb: false,
+            is_dir: false,
+            is_subtitle: false,
+            smb_server_id: None,
+        });
+        let now = Instant::now();
+        // 1. Edge down on video card + ACTION_CANCEL (system back gesture) -> must NOT open player
+        let _ = st.touch_down(20.0, 500.0, 1080.0, 2160.0, 3.0, 72.0, 48.0, now);
+        let cmds = st.touch_cancel();
+        assert!(cmds.is_empty());
+        assert_eq!(st.screen, Screen::Browser);
+
+        // 2. Horizontal drag ending in ACTION_UP -> must NOT open player
+        let _ = st.touch_down(20.0, 500.0, 1080.0, 2160.0, 3.0, 72.0, 48.0, now);
+        let _ = st.touch_move(160.0, 504.0, 1080.0, 2160.0, 3.0, 72.0, 48.0, now);
+        let cmds = st.touch_up(160.0, 504.0, 1080.0, 2160.0, 3.0, 72.0, 48.0, now);
+        assert!(cmds.is_empty());
+        assert_eq!(st.screen, Screen::Browser);
     }
 }

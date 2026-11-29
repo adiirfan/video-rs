@@ -71,6 +71,11 @@ enum Msg {
         vid_h: u32,
     },
     PlaybackCompleted,
+    UpdateStatus {
+        subtitle: String,
+        badge: String,
+        toast: String,
+    },
     PlaylistCreate(String),
     PlaylistAdd {
         pl_id: String,
@@ -328,7 +333,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     match kind {
                         0 => cmds.extend(state.touch_down(x, y, sw, sh, density, top_ins, bot_ins, now)),
                         1 => cmds.extend(state.touch_move(x, y, sw, sh, density, top_ins, bot_ins, now)),
-                        2 | 3 => cmds.extend(state.touch_up(x, y, sw, sh, density, top_ins, bot_ins, now)),
+                        2 => cmds.extend(state.touch_up(x, y, sw, sh, density, top_ins, bot_ins, now)),
+                        3 => cmds.extend(state.touch_cancel()),
                         _ => {}
                     }
                     dirty = true;
@@ -399,6 +405,14 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 }
                 Msg::PlaybackCompleted => {
                     cmds.extend(state.on_playback_completed(now));
+                    dirty = true;
+                }
+                Msg::UpdateStatus { subtitle, badge, toast } => {
+                    state.update_status = subtitle;
+                    state.update_badge = badge;
+                    if !toast.is_empty() {
+                        state.set_toast(toast, now);
+                    }
                     dirty = true;
                 }
                 Msg::PlaylistCreate(name) => {
@@ -1101,6 +1115,9 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     b.uhd_threads.store(t, std::sync::atomic::Ordering::Relaxed);
                     b.uhd_delay.store(d, std::sync::atomic::Ordering::Relaxed);
                     call_java_settings(&vm, activity.as_ref(), cfg.high_refresh_rate, cfg.auto_pip);
+                }
+                AppCmd::CheckForUpdates => {
+                    call_java_void(&vm, activity.as_ref(), "onCheckForUpdates");
                 }
             }
         }
@@ -2183,4 +2200,21 @@ pub extern "system" fn Java_dev_videors_app_MainActivity_nativeAv1Close<'l>(
     *b.pending_gl.lock().unwrap() = None;
     *b.dec.lock().unwrap() = None;
     send(Msg::Av1Mode(false));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeUpdateStatus<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    subtitle: JString<'l>,
+    badge: JString<'l>,
+    toast: JString<'l>,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let sub: String = if subtitle.is_null() { String::new() } else { subtitle.mutf8_chars(env)?.into() };
+        let bdg: String = if badge.is_null() { String::new() } else { badge.mutf8_chars(env)?.into() };
+        let tst: String = if toast.is_null() { String::new() } else { toast.mutf8_chars(env)?.into() };
+        send(Msg::UpdateStatus { subtitle: sub, badge: bdg, toast: tst });
+        Ok(())
+    });
 }

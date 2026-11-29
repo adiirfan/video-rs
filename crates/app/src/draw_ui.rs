@@ -628,7 +628,7 @@ fn draw_browser<F>(
                         }
                         ry += rh;
                     }
-                    SettingRow::Item { title, subtitle, value, active, .. } => {
+                    SettingRow::Item { id, title, subtitle, value, active } => {
                         let rh = 60.0 * d;
                         if ry + rh >= content_top && ry <= content_bot {
                             let card = Rect::new(content_x + 12.0 * d, ry + 3.0 * d, content_w - 24.0 * d, rh - 6.0 * d);
@@ -649,7 +649,12 @@ fn draw_browser<F>(
 
                             let text_max = (px - card.x - 22.0 * d).max(60.0 * d);
                             r.text(gl, batch, title, card.x + 12.0 * d, card.y + 23.0 * d, 14.5 * d, text_max, white, Weight::Medium);
-                            r.text(gl, batch, subtitle, card.x + 12.0 * d, card.y + 42.0 * d, 11.0 * d, text_max, quiet, Weight::Regular);
+                            let sub_txt = if id == "updates" && !state.update_status.is_empty() {
+                                state.update_status.as_str()
+                            } else {
+                                subtitle
+                            };
+                            r.text(gl, batch, sub_txt, card.x + 12.0 * d, card.y + 42.0 * d, 11.0 * d, text_max, quiet, Weight::Regular);
                         }
                         ry += rh;
                     }
