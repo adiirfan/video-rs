@@ -150,6 +150,14 @@ public class MainActivity extends Activity {
     private volatile boolean highRefreshRate = true;
     private volatile boolean autoPipEnabled = true;
     private float targetDisplayHz = 0f;
+    private int prePlayerOrientation = Configuration.ORIENTATION_UNDEFINED;
+    private boolean playerRotated = false;
+    private boolean inPlayerSession = false;
+    private final Runnable unlockOrientationTask = () -> {
+        if (!inPlayerSession) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+    };
 
     private final BroadcastReceiver pipReceiver = new BroadcastReceiver() {
         @Override
@@ -470,6 +478,12 @@ public class MainActivity extends Activity {
     }
 
     private void startPlaybackOnMain(String target, String title, long resumeMs) {
+        main.removeCallbacks(unlockOrientationTask);
+        if (!inPlayerSession) {
+            prePlayerOrientation = getResources().getConfiguration().orientation;
+            playerRotated = false;
+            inPlayerSession = true;
+        }
         synchronized (texLock) {
             if (videoSurface == null) {
                 pendingPlayTarget = target;
@@ -553,6 +567,7 @@ public class MainActivity extends Activity {
                 updatePipParams(false);
                 updateMediaNotification(false, safeDur(p), safeDur(p));
                 nativePlaybackState(false, false, safeDur(p), safeDur(p), videoW, videoH);
+                nativePlaybackCompleted();
             });
             mp.setOnErrorListener((p, what, extra) -> {
                 mediaPrepared = false;
@@ -666,9 +681,13 @@ public class MainActivity extends Activity {
                 updatePipParams(true);
                 updateMediaNotification(true, av1Player.currentPosMs, av1Player.durationMs);
             } else if (player != null && mediaPrepared) {
-                try { player.start(); } catch (RuntimeException ignored) {}
-                int pos = safePos(player);
                 int dur = safeDur(player);
+                int pos = safePos(player);
+                if (dur > 0 && pos >= dur - 300) {
+                    seekCompat(player, 0);
+                    pos = 0;
+                }
+                try { player.start(); } catch (RuntimeException ignored) {}
                 updatePipParams(true);
                 updateMediaNotification(true, pos, dur);
                 nativePlaybackState(true, false, pos, dur, videoW, videoH);
@@ -677,8 +696,53 @@ public class MainActivity extends Activity {
         });
     }
 
+    public void onReplayPlayer() {
+        main.post(() -> {
+            if (av1Player != null) {
+                if (currentTarget != null) {
+                    startPlaybackOnMain(currentTarget, currentTitle, 0);
+                }
+            } else if (player != null && mediaPrepared) {
+                seekCompat(player, 0);
+                try { player.start(); } catch (RuntimeException ignored) {}
+                int dur = safeDur(player);
+                updatePipParams(true);
+                updateMediaNotification(true, 0, dur);
+                nativePlaybackState(true, false, 0, dur, videoW, videoH);
+                scheduleProgressTick();
+            } else if (currentTarget != null) {
+                startPlaybackOnMain(currentTarget, currentTitle, 0);
+            }
+        });
+    }
+
     public void onStopPlayer() {
-        main.post(this::releasePlayer);
+        main.post(() -> {
+            releasePlayer();
+            // Reset any player brightness override back to system brightness
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp.screenBrightness >= 0f) {
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+                getWindow().setAttributes(lp);
+            }
+            // Restore original pre-player rotation immediately, then unlock to UNSPECIFIED
+            boolean shouldRestore = playerRotated || getRequestedOrientation() != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            int orig = prePlayerOrientation;
+            inPlayerSession = false;
+            playerRotated = false;
+            prePlayerOrientation = Configuration.ORIENTATION_UNDEFINED;
+            if (shouldRestore) {
+                main.removeCallbacks(unlockOrientationTask);
+                if (orig == Configuration.ORIENTATION_LANDSCAPE) {
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                } else if (orig == Configuration.ORIENTATION_PORTRAIT) {
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+                } else {
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                }
+                main.postDelayed(unlockOrientationTask, 700);
+            }
+        });
     }
 
     public void onSeekTo(long ms) {
@@ -742,6 +806,8 @@ public class MainActivity extends Activity {
 
     public void onToggleRotate() {
         main.post(() -> {
+            main.removeCallbacks(unlockOrientationTask);
+            playerRotated = true;
             int cur = getResources().getConfiguration().orientation;
             setRequestedOrientation(cur == Configuration.ORIENTATION_LANDSCAPE
                     ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -924,8 +990,8 @@ public class MainActivity extends Activity {
                 @Override public void onSeekTo(long pos) { MainActivity.this.onSeekTo(pos); }
                 @Override public void onRewind() { nativePipAction(-1); }
                 @Override public void onFastForward() { nativePipAction(1); }
-                @Override public void onSkipToPrevious() { nativePipAction(-1); }
-                @Override public void onSkipToNext() { nativePipAction(1); }
+                @Override public void onSkipToPrevious() { nativePipAction(-2); }
+                @Override public void onSkipToNext() { nativePipAction(2); }
                 @Override public void onCustomAction(String action, Bundle extras) {
                     if ("rew".equals(action)) nativePipAction(-1);
                     else if ("ff".equals(action)) nativePipAction(1);
@@ -1538,6 +1604,7 @@ public class MainActivity extends Activity {
                     if (decodeEof) {
                         main.post(() -> updateMediaNotification(false, durationMs, durationMs));
                         nativePlaybackState(false, false, durationMs, durationMs, width, height);
+                        nativePlaybackCompleted();
                         break;
                     }
                     continue;
@@ -2370,6 +2437,165 @@ public class MainActivity extends Activity {
         });
     }
 
+    public void onPromptCreatePlaylist() {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(18), dp(14), dp(18), dp(18));
+
+            EditText nameEt = new EditText(this);
+            nameEt.setHint("Playlist name (e.g. Favorites, Anime)");
+            nameEt.setHintTextColor(0xFF8A8A8A);
+            nameEt.setTextColor(0xFFFFFFFF);
+            nameEt.setTextSize(15f);
+            nameEt.setSingleLine(true);
+            nameEt.setBackground(holoInputBg(true));
+            nameEt.setPadding(dp(12), dp(10), dp(12), dp(10));
+            nameEt.setMinimumHeight(dp(44));
+            box.addView(nameEt);
+
+            final Dialog[] ref = new Dialog[1];
+            ref[0] = showHoloDialog(
+                    "NEW PLAYLIST",
+                    0xFF33B5E5,
+                    null,
+                    box,
+                    "CANCEL",
+                    "CREATE",
+                    () -> {
+                        String n = nameEt.getText().toString().trim();
+                        if (n.isEmpty()) return;
+                        if (ref[0] != null) ref[0].dismiss();
+                        nativeCreatePlaylist(n);
+                    },
+                    true);
+            nameEt.requestFocus();
+        });
+    }
+
+    public void onPromptVideoMenu(String packedPlaylists, String key, String title, String path, String uri, boolean isUrl) {
+        main.post(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            final Dialog[] ref = new Dialog[1];
+
+            List<String[]> playlists = new ArrayList<>();
+            if (packedPlaylists != null && !packedPlaylists.isEmpty()) {
+                for (String line : packedPlaylists.split("\n")) {
+                    int tab = line.indexOf('\t');
+                    if (tab > 0) {
+                        playlists.add(new String[] { line.substring(0, tab), line.substring(tab + 1) });
+                    }
+                }
+            }
+
+            // Action 1: Add to Playlist
+            TextView addPl = new TextView(this);
+            addPl.setText("Add to Playlist...");
+            addPl.setTextColor(0xFF33B5E5);
+            addPl.setTextSize(15f);
+            addPl.setPadding(dp(18), dp(14), dp(18), dp(14));
+            addPl.setOnClickListener(v -> {
+                if (ref[0] != null) ref[0].dismiss();
+                showAddToPlaylistDialog(playlists, key, title, path, uri, isUrl);
+            });
+            box.addView(addPl);
+
+            // Action 2: Play Next in Queue
+            box.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(1), 0xFF2E2E2E));
+            TextView playNext = new TextView(this);
+            playNext.setText("Play Next in Queue");
+            playNext.setTextColor(0xFFFFFFFF);
+            playNext.setTextSize(15f);
+            playNext.setPadding(dp(18), dp(14), dp(18), dp(14));
+            playNext.setOnClickListener(v -> {
+                if (ref[0] != null) ref[0].dismiss();
+                nativeQueuePlayNext(key, title, path, uri, isUrl);
+            });
+            box.addView(playNext);
+
+            // Action 3: Lock in Private Vault (local files only)
+            if (!isUrl && path != null && !path.isEmpty()) {
+                box.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(1), 0xFF2E2E2E));
+                TextView lockRow = new TextView(this);
+                lockRow.setText("Move to Private Vault");
+                lockRow.setTextColor(0xFFFFBB33);
+                lockRow.setTextSize(15f);
+                lockRow.setPadding(dp(18), dp(14), dp(18), dp(14));
+                lockRow.setOnClickListener(v -> {
+                    if (ref[0] != null) ref[0].dismiss();
+                    onPromptLockLocalVideo(path, title);
+                });
+                box.addView(lockRow);
+            }
+
+            ref[0] = showHoloDialog(
+                    title != null ? title.toUpperCase() : "VIDEO OPTIONS",
+                    0xFF33B5E5,
+                    null,
+                    box,
+                    "CANCEL",
+                    null,
+                    null,
+                    false);
+        });
+    }
+
+    private void showAddToPlaylistDialog(List<String[]> playlists, String key, String title, String path, String uri, boolean isUrl) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        final Dialog[] ref = new Dialog[1];
+
+        for (int i = 0; i < playlists.size(); i++) {
+            final String plId = playlists.get(i)[0];
+            final String plName = playlists.get(i)[1];
+            if (i > 0) box.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(1), 0xFF2E2E2E));
+            TextView row = new TextView(this);
+            row.setText(plName);
+            row.setTextColor(0xFFFFFFFF);
+            row.setTextSize(15f);
+            row.setPadding(dp(18), dp(14), dp(18), dp(14));
+            row.setOnClickListener(v -> {
+                if (ref[0] != null) ref[0].dismiss();
+                nativeAddToPlaylist(plId, "", key, title, path, uri, isUrl);
+            });
+            box.addView(row);
+        }
+
+        if (!playlists.isEmpty()) {
+            box.addView(makeDivider(ViewGroup.LayoutParams.MATCH_PARENT, dp(1), 0xFF2E2E2E));
+        }
+        LinearLayout newBox = new LinearLayout(this);
+        newBox.setOrientation(LinearLayout.VERTICAL);
+        newBox.setPadding(dp(18), dp(12), dp(18), dp(14));
+        EditText newNameEt = new EditText(this);
+        newNameEt.setHint("Or create new playlist...");
+        newNameEt.setHintTextColor(0xFF8A8A8A);
+        newNameEt.setTextColor(0xFFFFFFFF);
+        newNameEt.setTextSize(14.5f);
+        newNameEt.setSingleLine(true);
+        newNameEt.setBackground(holoInputBg(false));
+        newNameEt.setPadding(dp(10), dp(8), dp(10), dp(8));
+        newNameEt.setMinimumHeight(dp(42));
+        newBox.addView(newNameEt);
+        box.addView(newBox);
+
+        ref[0] = showHoloDialog(
+                "ADD TO PLAYLIST",
+                0xFF33B5E5,
+                null,
+                box,
+                "CANCEL",
+                "CREATE & ADD",
+                () -> {
+                    String nn = newNameEt.getText().toString().trim();
+                    if (nn.isEmpty()) return;
+                    if (ref[0] != null) ref[0].dismiss();
+                    nativeAddToPlaylist("", nn, key, title, path, uri, isUrl);
+                },
+                playlists.isEmpty());
+    }
+
     public void onPromptLockLocalVideo(String path, String title) {
         main.post(() -> {
             LinearLayout box = new LinearLayout(this);
@@ -2480,6 +2706,10 @@ public class MainActivity extends Activity {
     public static native void nativePipChanged(boolean inPip);
     public static native void nativePipAction(int code);
     public static native void nativeToast(String msg);
+    public static native void nativePlaybackCompleted();
+    public static native void nativeCreatePlaylist(String name);
+    public static native void nativeAddToPlaylist(String plId, String newName, String key, String title, String path, String uri, boolean isUrl);
+    public static native void nativeQueuePlayNext(String key, String title, String path, String uri, boolean isUrl);
     public static native void nativeVaultBioResult(int kind, byte[] key32, String msg);
     public static native void nativeVaultSubmit(int kind, String a, String b);
     public static native void nativeVaultAction(int kind, String a, String b);

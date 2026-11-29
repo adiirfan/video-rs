@@ -54,6 +54,73 @@ pub struct StreamEntry {
     pub url: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> RepeatMode {
+        match self {
+            RepeatMode::Off => RepeatMode::One,
+            RepeatMode::One => RepeatMode::All,
+            RepeatMode::All => RepeatMode::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "RPT OFF",
+            RepeatMode::One => "RPT 1",
+            RepeatMode::All => "RPT ALL",
+        }
+    }
+
+    pub fn toast_label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "Repeat: OFF",
+            RepeatMode::One => "Repeat: Replay Current Video",
+            RepeatMode::All => "Repeat: Loop Playlist",
+        }
+    }
+
+    pub fn to_code(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "off",
+            RepeatMode::One => "one",
+            RepeatMode::All => "all",
+        }
+    }
+
+    pub fn from_code(s: &str) -> RepeatMode {
+        match s {
+            "one" => RepeatMode::One,
+            "all" => RepeatMode::All,
+            _ => RepeatMode::Off,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistEntry {
+    pub key: String,
+    pub title: String,
+    pub path: String,
+    pub uri: String,
+    pub is_url: bool,
+    pub is_vault: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub items: Vec<PlaylistEntry>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AspectMode {
     Fit,
@@ -167,6 +234,7 @@ pub struct UserSettings {
     pub sub_scale_pct: u32,
     /// Video list grid columns (`0` = Auto, `1..=5` = manual / pinch-selected).
     pub grid_columns: u32,
+    pub repeat_mode: RepeatMode,
 }
 
 impl Default for UserSettings {
@@ -182,6 +250,7 @@ impl Default for UserSettings {
             av1_profile: Av1Profile::MaxFps,
             sub_scale_pct: 100,
             grid_columns: 0,
+            repeat_mode: RepeatMode::Off,
         }
     }
 }
@@ -192,6 +261,7 @@ pub struct LocalStore {
     pub resume: HashMap<String, (i64, i64)>,
     pub smb_servers: Vec<SmbServer>,
     pub streams: Vec<StreamEntry>,
+    pub playlists: Vec<Playlist>,
     pub settings: UserSettings,
 }
 
@@ -223,6 +293,27 @@ impl LocalStore {
                         url: (*url).to_string(),
                     });
                 }
+                ["pl", id, name] => {
+                    if !id.is_empty() && !name.is_empty() {
+                        s.playlists.push(Playlist {
+                            id: (*id).to_string(),
+                            name: (*name).to_string(),
+                            items: Vec::new(),
+                        });
+                    }
+                }
+                ["pli", pl_id, key, title, path, uri, is_url] => {
+                    if let Some(pl) = s.playlists.iter_mut().find(|x| x.id == *pl_id) {
+                        pl.items.push(PlaylistEntry {
+                            key: (*key).to_string(),
+                            title: (*title).to_string(),
+                            path: (*path).to_string(),
+                            uri: (*uri).to_string(),
+                            is_url: *is_url == "1",
+                            is_vault: false,
+                        });
+                    }
+                }
                 ["cfg", k, v] => match *k {
                     "high_hz" => s.settings.high_refresh_rate = *v != "0",
                     "aspect" => s.settings.default_aspect = AspectMode::from_code(v),
@@ -250,6 +341,7 @@ impl LocalStore {
                             s.settings.grid_columns = n.min(5);
                         }
                     }
+                    "repeat" => s.settings.repeat_mode = RepeatMode::from_code(v),
                     _ => {}
                 },
                 _ => {}
@@ -286,6 +378,24 @@ impl LocalStore {
             let c = |x: &str| x.replace(['\t', '\n', '\r'], " ");
             out.push_str(&format!("url\t{}\t{}\n", c(&st.title), c(&st.url)));
         }
+        for pl in &self.playlists {
+            let c = |x: &str| x.replace(['\t', '\n', '\r'], " ");
+            out.push_str(&format!("pl\t{}\t{}\n", c(&pl.id), c(&pl.name)));
+            for it in &pl.items {
+                if it.is_vault {
+                    continue;
+                }
+                out.push_str(&format!(
+                    "pli\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    c(&pl.id),
+                    c(&it.key),
+                    c(&it.title),
+                    c(&it.path),
+                    c(&it.uri),
+                    u8::from(it.is_url)
+                ));
+            }
+        }
         let cfg = &self.settings;
         out.push_str(&format!("cfg\thigh_hz\t{}\n", u8::from(cfg.high_refresh_rate)));
         out.push_str(&format!("cfg\taspect\t{}\n", cfg.default_aspect.to_code()));
@@ -297,6 +407,7 @@ impl LocalStore {
         out.push_str(&format!("cfg\tav1_prof\t{}\n", cfg.av1_profile.to_code()));
         out.push_str(&format!("cfg\tsub_scale\t{}\n", cfg.sub_scale_pct));
         out.push_str(&format!("cfg\tgrid_cols\t{}\n", cfg.grid_columns));
+        out.push_str(&format!("cfg\trepeat\t{}\n", cfg.repeat_mode.to_code()));
         out
     }
 
@@ -334,6 +445,50 @@ impl LocalStore {
         };
         self.streams.insert(0, StreamEntry { title: t, url: trimmed });
         self.streams.truncate(30);
+    }
+
+    pub fn create_playlist(&mut self, name: &str) -> String {
+        let clean = name.trim();
+        let final_name = if clean.is_empty() { "Playlist" } else { clean };
+        let mut n = self.playlists.len() + 1;
+        let mut id = format!("pl_{n}");
+        while self.playlists.iter().any(|p| p.id == id) {
+            n += 1;
+            id = format!("pl_{n}");
+        }
+        self.playlists.push(Playlist {
+            id: id.clone(),
+            name: final_name.to_string(),
+            items: Vec::new(),
+        });
+        id
+    }
+
+    pub fn delete_playlist(&mut self, id: &str) -> bool {
+        let before = self.playlists.len();
+        self.playlists.retain(|p| p.id != id);
+        self.playlists.len() != before
+    }
+
+    pub fn add_to_playlist(&mut self, pl_id: &str, entry: PlaylistEntry) -> bool {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == pl_id) {
+            if pl.items.iter().any(|x| x.key == entry.key) {
+                return false;
+            }
+            pl.items.push(entry);
+            return true;
+        }
+        false
+    }
+
+    pub fn remove_from_playlist(&mut self, pl_id: &str, index: usize) -> bool {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == pl_id)
+            && index < pl.items.len()
+        {
+            pl.items.remove(index);
+            return true;
+        }
+        false
     }
 }
 

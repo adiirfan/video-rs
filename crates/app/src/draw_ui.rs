@@ -2,7 +2,7 @@
 //! Draws both the responsive Browser (Local / LAN SMB / Network HLS) and the Player OSD,
 //! chapter ticks, VLC gesture HUD, and slide-over Tracks/Subtitles/Chapters/Quality drawer.
 
-use video_core::model::{AspectMode, format_size, format_time};
+use video_core::model::{AspectMode, RepeatMode, format_size, format_time};
 use video_core::ui::{AppState, BrowserTab, DrawerTab, Screen, SettingRow};
 use video_draw::batch::Batch;
 use video_draw::{Rect, Rgba};
@@ -149,13 +149,84 @@ fn draw_browser<F>(
             } else {
                 let chip_h = 40.0 * d;
                 let list_top = content_top + chip_h + 6.0 * d;
-                let list = state.filtered_local_videos();
-                if list.is_empty() {
-                    let msg = "No local videos found — tap REFRESH or open LAN / HLS";
-                    let em = 13.5 * d;
-                    let tw = r.measure(msg, em, content_w - 32.0 * d, Weight::Regular);
-                    r.text(gl, batch, msg, content_x + (content_w - tw) * 0.5, list_top + 60.0 * d, em, content_w - 32.0 * d, quiet, Weight::Regular);
+                if state.show_playlists {
+                    let row_h = 64.0 * d;
+                    if let Some(pid) = &state.active_playlist_id {
+                        if let Some(pl) = state.store.playlists.iter().find(|p| &p.id == pid) {
+                            let play_card = Rect::new(content_x + 12.0 * d, list_top + 4.0 * d - state.scroll_y, content_w - 24.0 * d, 54.0 * d);
+                            batch.rect(play_card, accent.with_alpha(0.16), 3.0 * d);
+                            batch.outline(play_card, accent, 3.0 * d, 1.2 * d);
+                            let lbl = format!("PLAY ALL  ({} videos)", pl.items.len());
+                            let em = 13.0 * d;
+                            let tw = r.measure(&lbl, em, play_card.w - 20.0 * d, Weight::Bold);
+                            r.text(gl, batch, &lbl, play_card.x + (play_card.w - tw) * 0.5, play_card.y + play_card.h * 0.5 + r.ascent(em) * 0.5 - 0.5 * d, em, tw + 4.0, accent, Weight::Bold);
+
+                            if pl.items.is_empty() {
+                                let msg = "Empty playlist — long-press any video in ALL or HLS to add";
+                                let em_e = 13.0 * d;
+                                let ew = r.measure(msg, em_e, content_w - 32.0 * d, Weight::Regular);
+                                r.text(gl, batch, msg, content_x + (content_w - ew) * 0.5, list_top + 100.0 * d, em_e, content_w - 32.0 * d, quiet, Weight::Regular);
+                            } else {
+                                for (i, it) in pl.items.iter().enumerate() {
+                                    let ry = list_top + (i + 1) as f32 * row_h - state.scroll_y;
+                                    if ry + row_h < content_top || ry > content_bot { continue; }
+                                    let card = Rect::new(content_x + 12.0 * d, ry + 3.0 * d, content_w - 24.0 * d, row_h - 6.0 * d);
+                                    batch.rect(card, Rgba::hex(CARD_BG), 3.0 * d);
+                                    let num = format!("{}", i + 1);
+                                    batch.rect(Rect::new(card.x + 10.0 * d, card.y + 16.0 * d, 30.0 * d, 24.0 * d), accent.with_alpha(0.18), 2.0 * d);
+                                    batch.outline(Rect::new(card.x + 10.0 * d, card.y + 16.0 * d, 30.0 * d, 24.0 * d), accent, 2.0 * d, 1.0 * d);
+                                    let nw = r.measure(&num, 11.0 * d, 28.0 * d, Weight::Bold);
+                                    r.text(gl, batch, &num, card.x + 10.0 * d + (30.0 * d - nw) * 0.5, card.y + 32.0 * d, 11.0 * d, 28.0 * d, accent, Weight::Bold);
+                                    r.text(gl, batch, &it.title, card.x + 50.0 * d, card.y + 25.0 * d, 14.5 * d, card.w - 86.0 * d, white, Weight::Medium);
+                                    let sub = if it.is_url { "Stream / URL" } else { "Local Video" };
+                                    r.text(gl, batch, sub, card.x + 50.0 * d, card.y + 44.0 * d, 11.0 * d, card.w - 86.0 * d, quiet, Weight::Regular);
+                                    r.text(gl, batch, "×", card.x + card.w - 26.0 * d, card.y + card.h * 0.5 + r.ascent(18.0 * d) * 0.5, 18.0 * d, 24.0 * d, quiet, Weight::Light);
+                                }
+                            }
+                        }
+                    } else {
+                        let add_card = Rect::new(content_x + 12.0 * d, list_top + 4.0 * d - state.scroll_y, content_w - 24.0 * d, 54.0 * d);
+                        batch.rect(add_card, Rgba::hex(SURFACE_DARK), 3.0 * d);
+                        batch.outline(add_card, accent, 3.0 * d, 1.2 * d);
+                        let lbl = "+ NEW PLAYLIST";
+                        let em = 13.0 * d;
+                        let tw = r.measure(lbl, em, add_card.w - 20.0 * d, Weight::Bold);
+                        r.text(gl, batch, lbl, add_card.x + (add_card.w - tw) * 0.5, add_card.y + add_card.h * 0.5 + r.ascent(em) * 0.5 - 0.5 * d, em, tw + 4.0, accent, Weight::Bold);
+
+                        if state.store.playlists.is_empty() {
+                            let msg = "No playlists yet — create one or long-press any video";
+                            let em_e = 13.0 * d;
+                            let ew = r.measure(msg, em_e, content_w - 32.0 * d, Weight::Regular);
+                            r.text(gl, batch, msg, content_x + (content_w - ew) * 0.5, list_top + 100.0 * d, em_e, content_w - 32.0 * d, quiet, Weight::Regular);
+                        } else {
+                            for (i, pl) in state.store.playlists.iter().enumerate() {
+                                let ry = list_top + (i + 1) as f32 * row_h - state.scroll_y;
+                                if ry + row_h < content_top || ry > content_bot { continue; }
+                                let card = Rect::new(content_x + 12.0 * d, ry + 3.0 * d, content_w - 24.0 * d, row_h - 6.0 * d);
+                                batch.rect(card, Rgba::hex(CARD_BG), 3.0 * d);
+                                batch.rect(Rect::new(card.x, card.y, 3.0 * d, card.h), accent, 0.0);
+                                r.text(gl, batch, &pl.name, card.x + 14.0 * d, card.y + 25.0 * d, 15.0 * d, card.w - 132.0 * d, white, Weight::Medium);
+                                let sub = format!("{} video{}", pl.items.len(), if pl.items.len() == 1 { "" } else { "s" });
+                                r.text(gl, batch, &sub, card.x + 14.0 * d, card.y + 44.0 * d, 11.5 * d, card.w - 132.0 * d, quiet, Weight::Regular);
+                                // PLAY pill
+                                let pr = Rect::new(card.x + card.w - 102.0 * d, card.y + 15.0 * d, 56.0 * d, 28.0 * d);
+                                batch.rect(pr, accent.with_alpha(0.18), 2.5 * d);
+                                batch.outline(pr, accent, 2.5 * d, 1.0 * d);
+                                let pem = 11.0 * d;
+                                let pw = r.measure("PLAY", pem, pr.w, Weight::Bold);
+                                r.text(gl, batch, "PLAY", pr.x + (pr.w - pw) * 0.5, pr.y + pr.h * 0.5 + r.ascent(pem) * 0.5 - 0.5 * d, pem, pw + 4.0, accent, Weight::Bold);
+                                r.text(gl, batch, "×", card.x + card.w - 26.0 * d, card.y + card.h * 0.5 + r.ascent(18.0 * d) * 0.5, 18.0 * d, 24.0 * d, quiet, Weight::Light);
+                            }
+                        }
+                    }
                 } else {
+                    let list = state.filtered_local_videos();
+                    if list.is_empty() {
+                        let msg = "No local videos found — tap REFRESH or open LAN / HLS";
+                        let em = 13.5 * d;
+                        let tw = r.measure(msg, em, content_w - 32.0 * d, Weight::Regular);
+                        r.text(gl, batch, msg, content_x + (content_w - tw) * 0.5, list_top + 60.0 * d, em, content_w - 32.0 * d, quiet, Weight::Regular);
+                    } else {
                     let gm = state.local_grid_metrics(content_w, d);
                     let cols = gm.cols;
                     let pad = gm.pad;
@@ -274,22 +345,30 @@ fn draw_browser<F>(
                             );
                         }
                     }
+                    }
                 }
 
-                // Folder filter chips bar (drawn over scrolled grid)
+                // Folder & Playlists filter chips bar (drawn over scrolled grid)
                 batch.rect(Rect::new(content_x, content_top, content_w, chip_h), Rgba::hex(BG_DARK), 0.0);
                 let mut cx = content_x + 12.0 * d;
                 let cy = content_top + 6.0 * d;
                 let ch = 28.0 * d;
-                let all_sel = state.local_folder_filter.is_none();
+                let all_sel = !state.show_playlists && state.local_folder_filter.is_none();
                 draw_chip(gl, r, batch, cx, cy, 56.0 * d, ch, "ALL", all_sel, accent, white, quiet, d);
                 cx += 64.0 * d;
+                let pl_lbl = if state.store.playlists.is_empty() {
+                    "PLAYLISTS".to_string()
+                } else {
+                    format!("LISTS ({})", state.store.playlists.len())
+                };
+                draw_chip(gl, r, batch, cx, cy, 88.0 * d, ch, &pl_lbl, state.show_playlists, accent, white, quiet, d);
+                cx += 96.0 * d;
                 for f in state.local_folders() {
                     let cw = (f.chars().count().min(14) as f32 * 8.5 + 24.0) * d;
                     if cx + cw > w - 8.0 * d {
                         break;
                     }
-                    let sel = state.local_folder_filter.as_deref() == Some(f.as_str());
+                    let sel = !state.show_playlists && state.local_folder_filter.as_deref() == Some(f.as_str());
                     draw_chip(gl, r, batch, cx, cy, cw, ch, &f, sel, accent, white, quiet, d);
                     cx += cw + 8.0 * d;
                 }
@@ -595,7 +674,19 @@ fn draw_browser<F>(
     batch.rect(Rect::new(0.0, 0.0, w, top_ins + header_h), Rgba::hex(BAR_BG), 0.0);
     batch.rect(Rect::new(0.0, top_ins + header_h - 2.0 * d, w, 2.0 * d), accent, 0.0);
     let title = match state.tab {
-        BrowserTab::Local => "Holo Video".to_string(),
+        BrowserTab::Local => {
+            if state.show_playlists {
+                if let Some(pid) = &state.active_playlist_id
+                    && let Some(pl) = state.store.playlists.iter().find(|p| &p.id == pid)
+                {
+                    format!("‹  {}", pl.name)
+                } else {
+                    "Playlists".to_string()
+                }
+            } else {
+                "Holo Video".to_string()
+            }
+        }
         BrowserTab::Vault => "Private Vault".to_string(),
         BrowserTab::Lan => match &state.smb_active_server {
             Some(srv) => format!("‹  {} {}", srv.name, state.smb_path),
@@ -619,7 +710,13 @@ fn draw_browser<F>(
         r.text(gl, batch, "PWD", lock_rc.x - pw - 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_a) * 0.5, em_a, pw + 4.0, quiet, Weight::Bold);
     } else {
         let act_lbl = match state.tab {
-            BrowserTab::Local => "REFRESH",
+            BrowserTab::Local => {
+                if state.show_playlists {
+                    if state.active_playlist_id.is_some() { "PLAY ALL" } else { "+ NEW" }
+                } else {
+                    "REFRESH"
+                }
+            }
             BrowserTab::Vault => "UNLOCK",
             BrowserTab::Lan => "+ SERVER",
             BrowserTab::Network => "+ URL",
@@ -759,12 +856,20 @@ fn draw_player_osd(
         draw_top_btn(r, batch, w - 102.0 * d, "SUB", state.selected_sub.is_some());
         draw_top_btn(r, batch, w - 48.0 * d, "LOCK", false);
 
-        // Center transport: [-10] [PLAY / PAUSE] [+10]
+        // Center transport: [|<] [-10s] [PLAY / PAUSE / REPLAY] [+10s] [>|]
         let cx = w * 0.5;
         let mid_y = h * 0.5;
-        batch.circle(cx, mid_y, 34.0 * d, Rgba::hex(BLACK).with_alpha(0.72));
+        let has_queue = state.queue.len() > 1;
+        let seek_off = if has_queue { 86.0 * d } else { 104.0 * d };
+        let seek_r = if has_queue { 23.0 * d } else { 26.0 * d };
+
+        batch.circle(cx, mid_y, 34.0 * d, Rgba::hex(BLACK).with_alpha(0.75));
         batch.outline(Rect::new(cx - 34.0 * d, mid_y - 34.0 * d, 68.0 * d, 68.0 * d), accent, 34.0 * d, 2.0 * d);
-        if state.is_playing {
+        if state.playback_completed {
+            let em_r = 12.0 * d;
+            let rw = r.measure("REPLAY", em_r, 60.0 * d, Weight::Bold);
+            r.text(gl, batch, "REPLAY", cx - rw * 0.5, mid_y + r.ascent(em_r) * 0.5, em_r, 60.0 * d, accent, Weight::Bold);
+        } else if state.is_playing {
             // Two crisp pause bars
             batch.rect(Rect::new(cx - 10.0 * d, mid_y - 12.0 * d, 6.0 * d, 24.0 * d), white, 1.0 * d);
             batch.rect(Rect::new(cx + 4.0 * d, mid_y - 12.0 * d, 6.0 * d, 24.0 * d), white, 1.0 * d);
@@ -772,12 +877,26 @@ fn draw_player_osd(
             draw_play_triangle(batch, cx + 2.0 * d, mid_y, 13.0 * d, accent);
         }
         // -10s / +10s circles
-        for (ox, lbl) in [(-104.0 * d, "-10s"), (104.0 * d, "+10s")] {
-            batch.circle(cx + ox, mid_y, 26.0 * d, Rgba::hex(BLACK).with_alpha(0.65));
-            batch.outline(Rect::new(cx + ox - 26.0 * d, mid_y - 26.0 * d, 52.0 * d, 52.0 * d), Rgba::hex(0x555555), 26.0 * d, 1.2 * d);
-            let em = 12.0 * d;
-            let tw = r.measure(lbl, em, 46.0 * d, Weight::Bold);
-            r.text(gl, batch, lbl, cx + ox - tw * 0.5, mid_y + r.ascent(em) * 0.5, em, 46.0 * d, white, Weight::Bold);
+        let step_s = state.store.settings.seek_step_s;
+        let rew_lbl = format!("-{step_s}s");
+        let fwd_lbl = format!("+{step_s}s");
+        for (ox, lbl) in [(-seek_off, rew_lbl.as_str()), (seek_off, fwd_lbl.as_str())] {
+            batch.circle(cx + ox, mid_y, seek_r, Rgba::hex(BLACK).with_alpha(0.65));
+            batch.outline(Rect::new(cx + ox - seek_r, mid_y - seek_r, seek_r * 2.0, seek_r * 2.0), Rgba::hex(0x555555), seek_r, 1.2 * d);
+            let em = if has_queue { 11.0 * d } else { 12.0 * d };
+            let tw = r.measure(lbl, em, seek_r * 1.9, Weight::Bold);
+            r.text(gl, batch, lbl, cx + ox - tw * 0.5, mid_y + r.ascent(em) * 0.5, em, seek_r * 1.9, white, Weight::Bold);
+        }
+        // Prev |< and Next >| circles when playing from a playlist / queue
+        if has_queue {
+            let qr = 21.0 * d;
+            for (ox, lbl) in [(-146.0 * d, "|<"), (146.0 * d, ">|")] {
+                batch.circle(cx + ox, mid_y, qr, Rgba::hex(BLACK).with_alpha(0.68));
+                batch.outline(Rect::new(cx + ox - qr, mid_y - qr, qr * 2.0, qr * 2.0), accent.with_alpha(0.75), qr, 1.2 * d);
+                let em = 12.0 * d;
+                let tw = r.measure(lbl, em, qr * 1.8, Weight::Bold);
+                r.text(gl, batch, lbl, cx + ox - tw * 0.5, mid_y + r.ascent(em) * 0.5, em, qr * 1.8, accent, Weight::Bold);
+            }
         }
 
         // Bottom translucent Holo panel
@@ -816,40 +935,57 @@ fn draw_player_osd(
         batch.circle(kx, seek_y, 11.0 * d, accent.with_alpha(0.28));
         batch.circle(kx, seek_y, 6.0 * d, accent);
 
-        // 5 Bottom action pills: [1.0×] [FIT] [PAUSE/PLAY] [ROTATE] [TRACKS]
+        // 5 Bottom action pills: [1.0×] [FIT] [RPT OFF/1/ALL] [ROTATE] [QUEUE/TRACKS]
         let bar_y = h - bot_ins - 44.0 * d;
         let slot_w = w / 5.0;
         let spd_lbl = format!("{:.2}×", state.speed).replace(".00", "");
-        let play_lbl = if state.is_playing { "PAUSE" } else { "PLAY" };
-        let trk_lbl = if !state.hls_variants.is_empty() { "QUALITY" } else { "TRACKS" };
-        let items = [spd_lbl.as_str(), state.aspect.label(), play_lbl, "ROTATE", trk_lbl];
-        let p_em = 11.5 * d;
+        let rpt = state.repeat_mode();
+        let rpt_lbl = rpt.label();
+        let trk_lbl = if state.queue.len() > 1 {
+            format!("LIST {}/{}", state.queue_index + 1, state.queue.len())
+        } else if !state.hls_variants.is_empty() {
+            "QUALITY".to_string()
+        } else {
+            "TRACKS".to_string()
+        };
+        let items = [spd_lbl.as_str(), state.aspect.label(), rpt_lbl, "ROTATE", trk_lbl.as_str()];
+        let p_em = 11.0 * d;
         for (i, lbl) in items.iter().enumerate() {
             let sx = i as f32 * slot_w;
-            let tw = r.measure(lbl, p_em, slot_w - 8.0 * d, Weight::Bold);
-            let col = if i == 2 { accent } else { white };
-            r.text(gl, batch, lbl, sx + (slot_w - tw) * 0.5, bar_y + 22.0 * d + r.ascent(p_em) * 0.5, p_em, slot_w - 8.0 * d, col, Weight::Bold);
+            let tw = r.measure(lbl, p_em, slot_w - 6.0 * d, Weight::Bold);
+            let col = if (i == 2 && rpt != RepeatMode::Off) || (i == 4 && state.queue.len() > 1) {
+                accent
+            } else {
+                white
+            };
+            r.text(gl, batch, lbl, sx + (slot_w - tw) * 0.5, bar_y + 22.0 * d + r.ascent(p_em) * 0.5, p_em, slot_w - 6.0 * d, col, Weight::Bold);
         }
     }
 
-    // Slide-over Dark Holo Drawer (Subtitles / Audio / Chapters / HLS Quality)
+    // Slide-over Dark Holo Drawer (Subtitles / Audio / Chapters / HLS Quality / Playlist Queue)
     if let Some(dtab) = state.drawer {
-        let dw = (300.0 * d).min(w * 0.82);
+        let dw = (310.0 * d).min(w * 0.84);
         let dx = w - dw;
         batch.rect(Rect::new(dx, 0.0, dw, h), Rgba::hex(0x0D0D0D).with_alpha(0.95), 0.0);
         batch.rect(Rect::new(dx, 0.0, 2.0 * d, h), accent, 0.0);
 
         let tab_h = 46.0 * d;
         let tab_y = top_ins;
-        let dtabs = [(DrawerTab::Subtitles, "SUBS"), (DrawerTab::Audio, "AUDIO"), (DrawerTab::Chapters, "CHAPS"), (DrawerTab::Quality, "HLS")];
-        let tw_slot = dw / 4.0;
+        let dtabs = [
+            (DrawerTab::Subtitles, "SUBS"),
+            (DrawerTab::Audio, "AUDIO"),
+            (DrawerTab::Chapters, "CHAPS"),
+            (DrawerTab::Quality, "HLS"),
+            (DrawerTab::Queue, "LIST"),
+        ];
+        let tw_slot = dw / 5.0;
         for (i, (t, lbl)) in dtabs.iter().enumerate() {
             let active = dtab == *t;
             let tx = dx + i as f32 * tw_slot;
             if active {
-                batch.rect(Rect::new(tx + 4.0 * d, tab_y + tab_h - 2.5 * d, tw_slot - 8.0 * d, 2.5 * d), accent, 0.0);
+                batch.rect(Rect::new(tx + 3.0 * d, tab_y + tab_h - 2.5 * d, tw_slot - 6.0 * d, 2.5 * d), accent, 0.0);
             }
-            let em = 10.5 * d;
+            let em = 10.0 * d;
             let mw = r.measure(lbl, em, tw_slot - 4.0 * d, Weight::Bold);
             r.text(gl, batch, lbl, tx + (tw_slot - mw) * 0.5, tab_y + tab_h * 0.5 + r.ascent(em) * 0.5, em, tw_slot - 4.0 * d, if active { accent } else { quiet }, Weight::Bold);
         }
@@ -904,6 +1040,16 @@ fn draw_player_osd(
                 } else {
                     for (i, v) in state.hls_variants.iter().enumerate() {
                         draw_row(r, batch, i, &v.label, state.selected_hls == Some(i));
+                    }
+                }
+            }
+            DrawerTab::Queue => {
+                if state.queue.is_empty() {
+                    draw_row(r, batch, 0, "Single video", true);
+                } else {
+                    for (i, q) in state.queue.iter().enumerate() {
+                        let lbl = format!("{}.  {}", i + 1, q.title);
+                        draw_row(r, batch, i, &lbl, i == state.queue_index);
                     }
                 }
             }

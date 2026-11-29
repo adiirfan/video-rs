@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::ass::SubtitleDoc;
 use crate::hls::HlsVariant;
 use crate::mkv::MkvChapter;
-use crate::model::{AspectMode, LocalStore, SmbServer, UserSettings, VideoItem, format_time};
+use crate::model::{AspectMode, LocalStore, PlaylistEntry, RepeatMode, SmbServer, UserSettings, VideoItem, format_time};
 
 #[derive(Clone, Debug)]
 pub enum SettingRow {
@@ -60,6 +60,7 @@ pub enum DrawerTab {
     Audio,
     Chapters,
     Quality,
+    Queue,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +94,7 @@ pub enum AppCmd {
     PlaySmb { server: SmbServer, path: String, title: String, resume_ms: i64 },
     Pause,
     Resume,
+    Replay,
     Stop,
     SeekTo(i64),
     SetSpeed(f32),
@@ -107,6 +109,8 @@ pub enum AppCmd {
     BrowseSmb { server: SmbServer, path: String },
     PromptAddSmb,
     PromptOpenUrl,
+    PromptCreatePlaylist,
+    PromptVideoMenu { key: String, title: String, path: String, uri: String, is_url: bool },
     RequestStoragePermission,
     RequestAllFilesAccess,
     OpenVaultTab,
@@ -137,6 +141,13 @@ pub struct AppState {
     // Browser lists
     pub local_videos: Vec<VideoItem>,
     pub local_folder_filter: Option<String>,
+    pub show_playlists: bool,
+    pub active_playlist_id: Option<String>,
+    // Active playback queue & repeat/replay state
+    pub queue: Vec<PlaylistEntry>,
+    pub queue_index: usize,
+    pub queue_title: String,
+    pub playback_completed: bool,
     // Shared Private Vault (.HoloVault)
     pub vault_unlocked: bool,
     pub vault_exists: bool,
@@ -217,6 +228,12 @@ impl AppState {
             has_permission: true,
             local_videos: Vec::new(),
             local_folder_filter: None,
+            show_playlists: false,
+            active_playlist_id: None,
+            queue: Vec::new(),
+            queue_index: 0,
+            queue_title: String::new(),
+            playback_completed: false,
             vault_unlocked: false,
             vault_exists: false,
             vault_has_all_files: false,
@@ -295,6 +312,7 @@ impl AppState {
         self.playing_is_vault = false;
         self.is_playing = false;
         self.is_buffering = true;
+        self.playback_completed = false;
         self.is_live = false;
         self.position_ms = 0;
         self.duration_ms = 0;
@@ -314,6 +332,152 @@ impl AppState {
         self.hls_variants.clear();
         self.selected_hls = None;
         self.show_osd(now);
+    }
+
+    pub fn repeat_mode(&self) -> RepeatMode {
+        self.store.settings.repeat_mode
+    }
+
+    pub fn cycle_repeat_mode(&mut self, now: Instant) -> Vec<AppCmd> {
+        self.store.settings.repeat_mode = self.store.settings.repeat_mode.next();
+        self.set_toast(self.store.settings.repeat_mode.toast_label(), now);
+        vec![AppCmd::PersistStore]
+    }
+
+    pub fn replay_current(&mut self, now: Instant) -> Vec<AppCmd> {
+        self.playback_completed = false;
+        self.position_ms = 0;
+        self.is_playing = true;
+        self.show_osd(now);
+        vec![AppCmd::Replay]
+    }
+
+    pub fn start_queue(&mut self, items: Vec<PlaylistEntry>, start_idx: usize, title: String, now: Instant) -> Vec<AppCmd> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        self.queue = items;
+        self.queue_title = title;
+        let idx = start_idx.min(self.queue.len() - 1);
+        self.play_queue_index(idx, now)
+    }
+
+    pub fn play_queue_index(&mut self, idx: usize, now: Instant) -> Vec<AppCmd> {
+        let Some(entry) = self.queue.get(idx).cloned() else {
+            return Vec::new();
+        };
+        self.queue_index = idx;
+        if entry.is_vault {
+            self.open_player_reset(format!("vault:{}", entry.key), entry.title.clone(), now);
+            self.playing_is_vault = true;
+            return vec![AppCmd::PlayVault { id: entry.key, title: entry.title }];
+        }
+        let resume_ms = if self.store.settings.resume_enabled {
+            self.store.resume.get(&entry.key).map_or(0, |&(p, _)| p)
+        } else {
+            0
+        };
+        self.open_player_reset(entry.key.clone(), entry.title.clone(), now);
+        if entry.is_url {
+            let is_hls = entry.uri.to_ascii_lowercase().contains(".m3u8");
+            vec![AppCmd::PlayUrl { url: entry.uri, title: entry.title, resume_ms, is_hls }]
+        } else {
+            vec![AppCmd::PlayLocal { path: entry.path, uri: entry.uri, title: entry.title, resume_ms }]
+        }
+    }
+
+    pub fn play_next(&mut self, now: Instant, from_completion: bool) -> Vec<AppCmd> {
+        if self.queue.is_empty() {
+            return Vec::new();
+        }
+        if self.queue_index + 1 < self.queue.len() {
+            let next = self.queue_index + 1;
+            let mut cmds = self.play_queue_index(next, now);
+            if from_completion {
+                self.set_toast(format!("Next: {}", self.playing_title), now);
+            }
+            if !self.playing_is_vault && self.store.settings.resume_enabled {
+                cmds.push(AppCmd::PersistStore);
+            }
+            return cmds;
+        }
+        if self.store.settings.repeat_mode == RepeatMode::All {
+            let mut cmds = self.play_queue_index(0, now);
+            self.set_toast(format!("Playlist loop: {}", self.playing_title), now);
+            if !self.playing_is_vault && self.store.settings.resume_enabled {
+                cmds.push(AppCmd::PersistStore);
+            }
+            return cmds;
+        }
+        if !from_completion {
+            self.set_toast("End of playlist", now);
+        }
+        Vec::new()
+    }
+
+    pub fn play_prev(&mut self, now: Instant) -> Vec<AppCmd> {
+        if self.queue.is_empty() {
+            return Vec::new();
+        }
+        if self.position_ms > 3_500 {
+            self.position_ms = 0;
+            self.playback_completed = false;
+            self.show_osd(now);
+            return vec![AppCmd::SeekTo(0)];
+        }
+        if self.queue_index > 0 {
+            let prev = self.queue_index - 1;
+            return self.play_queue_index(prev, now);
+        }
+        if self.store.settings.repeat_mode == RepeatMode::All {
+            let last = self.queue.len() - 1;
+            return self.play_queue_index(last, now);
+        }
+        self.replay_current(now)
+    }
+
+    pub fn on_playback_completed(&mut self, now: Instant) -> Vec<AppCmd> {
+        if self.screen != Screen::Player {
+            return Vec::new();
+        }
+        if !self.playing_is_vault {
+            self.store.resume.remove(&self.playing_key);
+        }
+        match self.store.settings.repeat_mode {
+            RepeatMode::One => {
+                self.set_toast("Replaying video", now);
+                self.replay_current(now)
+            }
+            RepeatMode::All | RepeatMode::Off => {
+                let has_next = self.queue_index + 1 < self.queue.len()
+                    || (self.store.settings.repeat_mode == RepeatMode::All && self.queue.len() > 1);
+                if has_next {
+                    self.play_next(now, true)
+                } else if self.store.settings.repeat_mode == RepeatMode::All {
+                    self.set_toast("Replaying video", now);
+                    self.replay_current(now)
+                } else {
+                    self.is_playing = false;
+                    self.playback_completed = true;
+                    if self.duration_ms > 0 {
+                        self.position_ms = self.duration_ms;
+                    }
+                    self.show_osd(now);
+                    vec![AppCmd::PersistStore]
+                }
+            }
+        }
+    }
+
+    pub fn queue_play_next_entry(&mut self, entry: PlaylistEntry, now: Instant) {
+        if self.queue.is_empty() {
+            self.queue.push(entry);
+            self.queue_index = 0;
+        } else {
+            let ins = (self.queue_index + 1).min(self.queue.len());
+            self.queue.insert(ins, entry);
+        }
+        self.set_toast("Added to play next in queue", now);
     }
 
     pub fn settings_rows(&self) -> Vec<SettingRow> {
@@ -449,6 +613,7 @@ impl AppState {
                     DrawerTab::Audio => self.audio_tracks.len(),
                     DrawerTab::Chapters => self.chapters.len(),
                     DrawerTab::Quality => self.hls_variants.len() + 1,
+                    DrawerTab::Queue => self.queue.len().max(1),
                 };
                 let total_h = count as f32 * 48.0 * d + 24.0 * d;
                 let view_h = (h - top_ins - bot_ins - 96.0 * d).max(1.0);
@@ -466,11 +631,20 @@ impl AppState {
         match self.tab {
             BrowserTab::Local => {
                 let list_top = content_top + 46.0 * d;
+                let view_h = (content_bot - list_top).max(1.0);
+                if self.show_playlists {
+                    let count = if let Some(pid) = &self.active_playlist_id {
+                        self.store.playlists.iter().find(|p| &p.id == pid).map_or(1, |p| p.items.len() + 1)
+                    } else {
+                        self.store.playlists.len() + 1
+                    };
+                    let total_h = count as f32 * 64.0 * d + 16.0 * d;
+                    return (total_h - view_h).max(0.0);
+                }
                 let gm = self.local_grid_metrics(content_w, d);
                 let count = self.filtered_local_videos().len();
                 let rows = count.div_ceil(gm.cols);
                 let total_h = rows as f32 * (gm.card_h + gm.gap) + gm.pad;
-                let view_h = (content_bot - list_top).max(1.0);
                 (total_h - view_h).max(0.0)
             }
             BrowserTab::Vault => {
@@ -781,6 +955,16 @@ impl AppState {
             }
             return (true, cmds);
         }
+        if self.tab == BrowserTab::Local && self.active_playlist_id.is_some() {
+            self.active_playlist_id = None;
+            self.scroll_y = 0.0;
+            return (true, cmds);
+        }
+        if self.tab == BrowserTab::Local && self.show_playlists {
+            self.show_playlists = false;
+            self.scroll_y = 0.0;
+            return (true, cmds);
+        }
         if self.tab == BrowserTab::Local && self.local_folder_filter.is_some() {
             self.local_folder_filter = None;
             self.scroll_y = 0.0;
@@ -1067,7 +1251,23 @@ impl AppState {
             }
             if x >= w - 120.0 * d {
                 match self.tab {
-                    BrowserTab::Local => cmds.push(AppCmd::RefreshLocal),
+                    BrowserTab::Local => {
+                        if self.show_playlists {
+                            if let Some(pid) = self.active_playlist_id.clone() {
+                                if let Some(pl) = self.store.playlists.iter().find(|p| p.id == pid).cloned() {
+                                    if pl.items.is_empty() {
+                                        self.set_toast("Playlist is empty — long-press videos in ALL to add", now);
+                                    } else {
+                                        cmds.extend(self.start_queue(pl.items, 0, pl.name, now));
+                                    }
+                                }
+                            } else {
+                                cmds.push(AppCmd::PromptCreatePlaylist);
+                            }
+                        } else {
+                            cmds.push(AppCmd::RefreshLocal);
+                        }
+                    }
                     BrowserTab::Vault => {}
                     BrowserTab::Lan => cmds.push(AppCmd::PromptAddSmb),
                     BrowserTab::Network => cmds.push(AppCmd::PromptOpenUrl),
@@ -1078,6 +1278,11 @@ impl AppState {
                         cmds.push(AppCmd::PersistStore);
                     }
                 }
+                return cmds;
+            }
+            if self.tab == BrowserTab::Local && self.active_playlist_id.is_some() && x < nav_w + 56.0 * d {
+                self.active_playlist_id = None;
+                self.scroll_y = 0.0;
                 return cmds;
             }
             if self.tab == BrowserTab::Lan && self.smb_active_server.is_some() && x < nav_w + 56.0 * d {
@@ -1098,26 +1303,87 @@ impl AppState {
                     cmds.push(AppCmd::RequestStoragePermission);
                     return cmds;
                 }
-                // Folder chips strip (40dp tall)
+                // Folder & Playlists chips strip (40dp tall)
                 let chip_h = 40.0 * d;
                 if y >= content_top && y < content_top + chip_h {
                     let folders = self.local_folders();
                     let mut cx = content_x + 12.0 * d;
                     let all_w = 56.0 * d;
                     if x >= cx && x < cx + all_w {
+                        self.show_playlists = false;
+                        self.active_playlist_id = None;
                         self.local_folder_filter = None;
                         self.scroll_y = 0.0;
                         return cmds;
                     }
                     cx += all_w + 8.0 * d;
+                    let pl_w = 88.0 * d;
+                    if x >= cx && x < cx + pl_w {
+                        self.show_playlists = true;
+                        self.active_playlist_id = None;
+                        self.local_folder_filter = None;
+                        self.scroll_y = 0.0;
+                        return cmds;
+                    }
+                    cx += pl_w + 8.0 * d;
                     for f in folders {
                         let cw = (f.chars().count().min(14) as f32 * 8.5 + 24.0) * d;
                         if x >= cx && x < cx + cw {
+                            self.show_playlists = false;
+                            self.active_playlist_id = None;
                             self.local_folder_filter = Some(f);
                             self.scroll_y = 0.0;
                             return cmds;
                         }
                         cx += cw + 8.0 * d;
+                    }
+                    return cmds;
+                }
+
+                // Playlists browser & playlist detail view
+                if self.show_playlists {
+                    let list_top = content_top + chip_h + 6.0 * d;
+                    let row_h = 64.0 * d;
+                    let rel_y = y - list_top + self.scroll_y;
+                    if rel_y < 0.0 {
+                        return cmds;
+                    }
+                    let row = (rel_y / row_h) as usize;
+                    if let Some(pid) = self.active_playlist_id.clone() {
+                        if let Some(pl) = self.store.playlists.iter().find(|p| p.id == pid).cloned() {
+                            if row == 0 {
+                                if pl.items.is_empty() {
+                                    self.set_toast("Long-press any video in ALL to add it here", now);
+                                } else {
+                                    cmds.extend(self.start_queue(pl.items, 0, pl.name, now));
+                                }
+                            } else if let Some(idx) = row.checked_sub(1) && idx < pl.items.len() {
+                                if x >= w - 52.0 * d {
+                                    self.store.remove_from_playlist(&pid, idx);
+                                    cmds.push(AppCmd::PersistStore);
+                                    self.set_toast("Removed from playlist", now);
+                                } else {
+                                    cmds.extend(self.start_queue(pl.items, idx, pl.name, now));
+                                }
+                            }
+                        }
+                    } else if row == 0 {
+                        cmds.push(AppCmd::PromptCreatePlaylist);
+                    } else if let Some(idx) = row.checked_sub(1) && let Some(pl) = self.store.playlists.get(idx).cloned() {
+                        if x >= w - 52.0 * d {
+                            self.store.delete_playlist(&pl.id);
+                            cmds.push(AppCmd::PersistStore);
+                            self.set_toast(format!("Deleted playlist \"{}\"", pl.name), now);
+                        } else if x >= w - 122.0 * d {
+                            if pl.items.is_empty() {
+                                self.set_toast("Playlist is empty", now);
+                            } else {
+                                cmds.extend(self.start_queue(pl.items, 0, pl.name, now));
+                            }
+                        } else {
+                            self.active_playlist_id = Some(pl.id);
+                            self.scroll_y = 0.0;
+                        }
                     }
                     return cmds;
                 }
@@ -1135,26 +1401,32 @@ impl AppState {
                     let col = ((x - content_x - pad) / (card_w + gap)) as usize;
                     let row = (rel_y / (card_h + gap)) as usize;
                     let idx = row * cols + col.min(cols - 1);
-                    let list = self.filtered_local_videos();
+                    let list: Vec<VideoItem> = self.filtered_local_videos().into_iter().cloned().collect();
                     if let Some(v) = list.get(idx) {
-                        if is_long_press && !v.path.is_empty() {
-                            cmds.push(AppCmd::PromptLockLocalVideo {
-                                path: v.path.clone(),
+                        let key = if !v.path.is_empty() { v.path.clone() } else { v.content_uri.clone() };
+                        if is_long_press {
+                            cmds.push(AppCmd::PromptVideoMenu {
+                                key,
                                 title: v.title.clone(),
+                                path: v.path.clone(),
+                                uri: v.content_uri.clone(),
+                                is_url: false,
                             });
                             return cmds;
                         }
-                        let key = if !v.path.is_empty() { v.path.clone() } else { v.content_uri.clone() };
-                        let resume_ms = if self.store.settings.resume_enabled {
-                            self.store.resume.get(&key).map_or(0, |&(p, _)| p)
-                        } else {
-                            0
-                        };
-                        let path = v.path.clone();
-                        let uri = v.content_uri.clone();
-                        let title = v.title.clone();
-                        self.open_player_reset(key, title.clone(), now);
-                        cmds.push(AppCmd::PlayLocal { path, uri, title, resume_ms });
+                        let q_items: Vec<PlaylistEntry> = list
+                            .iter()
+                            .map(|it| PlaylistEntry {
+                                key: if !it.path.is_empty() { it.path.clone() } else { it.content_uri.clone() },
+                                title: it.title.clone(),
+                                path: it.path.clone(),
+                                uri: it.content_uri.clone(),
+                                is_url: false,
+                                is_vault: false,
+                            })
+                            .collect();
+                        let q_name = self.local_folder_filter.clone().unwrap_or_else(|| "Local Videos".into());
+                        cmds.extend(self.start_queue(q_items, idx, q_name, now));
                     }
                 }
             }
@@ -1190,9 +1462,19 @@ impl AppState {
                                 title: v.title,
                             });
                         } else {
-                            self.open_player_reset(format!("vault:{}", v.id), v.title.clone(), now);
-                            self.playing_is_vault = true;
-                            cmds.push(AppCmd::PlayVault { id: v.id, title: v.title });
+                            let q_items: Vec<PlaylistEntry> = self
+                                .vault_videos
+                                .iter()
+                                .map(|it| PlaylistEntry {
+                                    key: it.id.clone(),
+                                    title: it.title.clone(),
+                                    path: String::new(),
+                                    uri: String::new(),
+                                    is_url: false,
+                                    is_vault: true,
+                                })
+                                .collect();
+                            cmds.extend(self.start_queue(q_items, idx, "Private Vault".into(), now));
                         }
                     }
                 }
@@ -1253,15 +1535,29 @@ impl AppState {
                     if x >= w - 52.0 * d {
                         self.store.streams.remove(idx - 1);
                         cmds.push(AppCmd::PersistStore);
+                    } else if is_long_press {
+                        cmds.push(AppCmd::PromptVideoMenu {
+                            key: st.url.clone(),
+                            title: st.title.clone(),
+                            path: String::new(),
+                            uri: st.url.clone(),
+                            is_url: true,
+                        });
                     } else {
-                        let is_hls = st.url.to_ascii_lowercase().contains(".m3u8");
-                        let resume_ms = if self.store.settings.resume_enabled {
-                            self.store.resume.get(&st.url).map_or(0, |&(p, _)| p)
-                        } else {
-                            0
-                        };
-                        self.open_player_reset(st.url.clone(), st.title.clone(), now);
-                        cmds.push(AppCmd::PlayUrl { url: st.url, title: st.title, resume_ms, is_hls });
+                        let q_items: Vec<PlaylistEntry> = self
+                            .store
+                            .streams
+                            .iter()
+                            .map(|s| PlaylistEntry {
+                                key: s.url.clone(),
+                                title: s.title.clone(),
+                                path: String::new(),
+                                uri: s.url.clone(),
+                                is_url: true,
+                                is_vault: false,
+                            })
+                            .collect();
+                        cmds.extend(self.start_queue(q_items, idx - 1, "HLS & Streams".into(), now));
                     }
                 }
             }
@@ -1405,15 +1701,16 @@ impl AppState {
                 self.show_osd(now);
                 return cmds;
             }
-            // Drawer tab strip at top
+            // Drawer tab strip at top (5 tabs: SUBS | AUDIO | CHAPS | HLS | QUEUE)
             let tab_y = top_ins + 46.0 * d;
             if y >= top_ins && y < tab_y {
-                let idx = (((x - dx) / (dw / 4.0)) as usize).min(3);
+                let idx = (((x - dx) / (dw / 5.0)) as usize).min(4);
                 self.drawer = Some(match idx {
                     0 => DrawerTab::Subtitles,
                     1 => DrawerTab::Audio,
                     2 => DrawerTab::Chapters,
-                    _ => DrawerTab::Quality,
+                    3 => DrawerTab::Quality,
+                    _ => DrawerTab::Queue,
                 });
                 self.scroll_y = 0.0;
                 return cmds;
@@ -1472,6 +1769,12 @@ impl AppState {
                                 is_hls: true,
                             });
                             self.set_toast(format!("Quality: {}", v.label), now);
+                            self.drawer = None;
+                        }
+                    }
+                    DrawerTab::Queue => {
+                        if row < self.queue.len() {
+                            cmds.extend(self.play_queue_index(row, now));
                             self.drawer = None;
                         }
                     }
@@ -1543,19 +1846,15 @@ impl AppState {
                         self.set_toast(format!("Aspect: {}", self.aspect.label()), now);
                     }
                     2 => {
-                        if self.is_playing {
-                            self.is_playing = false;
-                            cmds.push(AppCmd::Pause);
-                        } else {
-                            self.is_playing = true;
-                            cmds.push(AppCmd::Resume);
-                        }
+                        cmds.extend(self.cycle_repeat_mode(now));
                     }
                     3 => {
                         cmds.push(AppCmd::ToggleRotate);
                     }
                     _ => {
-                        self.drawer = Some(if !self.hls_variants.is_empty() {
+                        self.drawer = Some(if self.queue.len() > 1 {
+                            DrawerTab::Queue
+                        } else if !self.hls_variants.is_empty() {
                             DrawerTab::Quality
                         } else {
                             DrawerTab::Subtitles
@@ -1567,12 +1866,17 @@ impl AppState {
                 return cmds;
             }
 
-            // Center transport buttons (Play/Pause, -10s, +10s)
+            // Center transport buttons: [|<] [-10s] [PLAY / PAUSE / REPLAY] [+10s] [>|]
             let cx = w * 0.5;
             let cy = h * 0.5;
+            let has_queue = self.queue.len() > 1;
+            let seek_off = if has_queue { 86.0 * d } else { 104.0 * d };
+            let seek_rad = if has_queue { 30.0 * d } else { 40.0 * d };
             if (y - cy).abs() < 44.0 * d {
-                if (x - cx).abs() < 42.0 * d {
-                    if self.is_playing {
+                if (x - cx).abs() < 40.0 * d {
+                    if self.playback_completed {
+                        cmds.extend(self.replay_current(now));
+                    } else if self.is_playing {
                         self.is_playing = false;
                         cmds.push(AppCmd::Pause);
                     } else {
@@ -1583,20 +1887,30 @@ impl AppState {
                     return cmds;
                 }
                 let step_ms = self.store.settings.seek_step_s as i64 * 1000;
-                if (x - (cx - 104.0 * d)).abs() < 40.0 * d && self.duration_ms > 0 {
+                if (x - (cx - seek_off)).abs() < seek_rad && self.duration_ms > 0 {
                     let target = (self.position_ms - step_ms).max(0);
                     self.position_ms = target;
+                    self.playback_completed = false;
                     cmds.push(AppCmd::SeekTo(target));
                     self.gesture_hud = Some((GestureHud::Seek { target_ms: target, delta_ms: -step_ms }, now + Duration::from_millis(800)));
                     self.show_osd(now);
                     return cmds;
                 }
-                if (x - (cx + 104.0 * d)).abs() < 40.0 * d && self.duration_ms > 0 {
+                if (x - (cx + seek_off)).abs() < seek_rad && self.duration_ms > 0 {
                     let target = (self.position_ms + step_ms).min(self.duration_ms);
                     self.position_ms = target;
+                    self.playback_completed = false;
                     cmds.push(AppCmd::SeekTo(target));
                     self.gesture_hud = Some((GestureHud::Seek { target_ms: target, delta_ms: step_ms }, now + Duration::from_millis(800)));
                     self.show_osd(now);
+                    return cmds;
+                }
+                if has_queue && (x - (cx - 146.0 * d)).abs() < 30.0 * d {
+                    cmds.extend(self.play_prev(now));
+                    return cmds;
+                }
+                if has_queue && (x - (cx + 146.0 * d)).abs() < 30.0 * d {
+                    cmds.extend(self.play_next(now, false));
                     return cmds;
                 }
             }
@@ -1750,5 +2064,67 @@ mod tests {
         assert_eq!(st.local_grid_metrics(w, d).cols, 1);
         st.pinch_event(2, 1.92, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
         assert_eq!(st.store.settings.grid_columns, 1);
+    }
+
+    #[test]
+    fn replay_and_playlist_queue_advance_and_loop() {
+        let mut st = AppState::new(LocalStore::default());
+        let now = Instant::now();
+        let pid = st.store.create_playlist("Anime Night");
+        assert!(st.store.add_to_playlist(&pid, PlaylistEntry {
+            key: "/sdcard/ep1.mp4".into(),
+            title: "Episode 1".into(),
+            path: "/sdcard/ep1.mp4".into(),
+            uri: String::new(),
+            is_url: false,
+            is_vault: false,
+        }));
+        assert!(st.store.add_to_playlist(&pid, PlaylistEntry {
+            key: "/sdcard/ep2.mp4".into(),
+            title: "Episode 2".into(),
+            path: "/sdcard/ep2.mp4".into(),
+            uri: String::new(),
+            is_url: false,
+            is_vault: false,
+        }));
+
+        // Persistence roundtrip
+        let rt = LocalStore::from_text(&st.store.to_text());
+        assert_eq!(rt.playlists.len(), 1);
+        assert_eq!(rt.playlists[0].items.len(), 2);
+
+        // Start playlist at item 0 -> completion auto-advances to item 1
+        let items = st.store.playlists[0].items.clone();
+        let cmds = st.start_queue(items, 0, "Anime Night".into(), now);
+        assert_eq!(st.queue_index, 0);
+        assert!(matches!(cmds.first(), Some(AppCmd::PlayLocal { .. })));
+
+        let cmds = st.on_playback_completed(now);
+        assert_eq!(st.queue_index, 1);
+        assert_eq!(st.playing_title, "Episode 2");
+        assert!(matches!(cmds.first(), Some(AppCmd::PlayLocal { .. })));
+
+        // RepeatMode::One auto-replays current item
+        st.store.settings.repeat_mode = RepeatMode::One;
+        let cmds = st.on_playback_completed(now);
+        assert_eq!(st.queue_index, 1);
+        assert!(matches!(cmds.first(), Some(AppCmd::Replay)));
+
+        // RepeatMode::All wraps back to item 0 at end of playlist
+        st.store.settings.repeat_mode = RepeatMode::All;
+        let cmds = st.on_playback_completed(now);
+        assert_eq!(st.queue_index, 0);
+        assert_eq!(st.playing_title, "Episode 1");
+        assert!(matches!(cmds.first(), Some(AppCmd::PlayLocal { .. })));
+
+        // RepeatMode::Off at end of playlist sets playback_completed for REPLAY button
+        st.queue_index = 1;
+        st.store.settings.repeat_mode = RepeatMode::Off;
+        let _ = st.on_playback_completed(now);
+        assert!(st.playback_completed);
+        assert!(!st.is_playing);
+        let cmds = st.replay_current(now);
+        assert!(!st.playback_completed);
+        assert!(matches!(cmds.first(), Some(AppCmd::Replay)));
     }
 }

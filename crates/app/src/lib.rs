@@ -21,7 +21,7 @@ use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
 use video_core::ass::SubtitleDoc;
 use video_core::hls::{self, HlsVariant};
 use video_core::mkv::{self, MkvMetadata};
-use video_core::model::{LocalStore, SmbServer, VideoItem};
+use video_core::model::{LocalStore, PlaylistEntry, SmbServer, VideoItem};
 use video_core::smb;
 use video_core::ui::{AppCmd, AppState, AudioTrackEntry, BrowserTab, Screen, SubTrackEntry};
 use video_draw::batch::Batch;
@@ -70,6 +70,14 @@ enum Msg {
         vid_w: u32,
         vid_h: u32,
     },
+    PlaybackCompleted,
+    PlaylistCreate(String),
+    PlaylistAdd {
+        pl_id: String,
+        new_name: String,
+        entry: PlaylistEntry,
+    },
+    QueuePlayNext(PlaylistEntry),
     AudioTracks(Vec<AudioTrackEntry>, i32),
     LocalVideos {
         has_perm: bool,
@@ -217,6 +225,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
         0.0, 0.0, 0.0, 1.0,
     ];
     let mut video_frame_pending = false;
+    let mut video_tex_bound = false;
     let mut av1_mode = false;
     let mut av1_frame_pending = false;
     let mut screen = (1080u32, 2400u32);
@@ -262,6 +271,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     let act_clone = vm.attach_current_thread(|env| env.new_global_ref(&act)).ok();
                     *vault_activity.lock().unwrap() = act_clone;
                     activity = Some(act);
+                    video_tex_bound = false;
                     state.vault_has_all_files = call_java_bool(&vm, activity.as_ref(), "hasAllFilesAccess");
                     state.vault_exists = vault_bridge::vault_exists();
                     let store = std::fs::read_to_string(data_dir.join("store.txt"))
@@ -291,6 +301,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                             let tex_id = vp.oes_texture_id();
                             video_pass = Some(vp);
                             notify_java_oes_ready(&vm, activity.as_ref(), tex_id as i32);
+                            video_tex_bound = true;
+                        } else if !video_tex_bound && let Some(vp) = video_pass.as_ref() {
+                            notify_java_oes_ready(&vm, activity.as_ref(), vp.oes_texture_id() as i32);
+                            video_tex_bound = true;
                         }
                         dirty = true;
                     }
@@ -372,6 +386,9 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         state.store.save_position(&state.playing_key, state.position_ms, state.duration_ms);
                         let _ = std::fs::write(data_dir.join("store.txt"), state.store.to_text());
                     }
+                    if playing {
+                        state.playback_completed = false;
+                    }
                     if state.osd_visible
                         || prev_playing != playing
                         || prev_buf != buffering
@@ -379,6 +396,45 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     {
                         dirty = true;
                     }
+                }
+                Msg::PlaybackCompleted => {
+                    cmds.extend(state.on_playback_completed(now));
+                    dirty = true;
+                }
+                Msg::PlaylistCreate(name) => {
+                    let clean = name.trim();
+                    if !clean.is_empty() {
+                        state.store.create_playlist(clean);
+                        state.set_toast(format!("Created playlist \"{clean}\""), now);
+                        cmds.push(AppCmd::PersistStore);
+                        dirty = true;
+                    }
+                }
+                Msg::PlaylistAdd { pl_id, new_name, entry } => {
+                    let target_id = if !new_name.trim().is_empty() {
+                        state.store.create_playlist(&new_name)
+                    } else {
+                        pl_id
+                    };
+                    let title = entry.title.clone();
+                    let pl_name = state
+                        .store
+                        .playlists
+                        .iter()
+                        .find(|p| p.id == target_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "Playlist".into());
+                    if state.store.add_to_playlist(&target_id, entry) {
+                        state.set_toast(format!("Added \"{title}\" to {pl_name}"), now);
+                        cmds.push(AppCmd::PersistStore);
+                    } else {
+                        state.set_toast(format!("Already in {pl_name}"), now);
+                    }
+                    dirty = true;
+                }
+                Msg::QueuePlayNext(entry) => {
+                    state.queue_play_next_entry(entry, now);
+                    dirty = true;
                 }
                 Msg::AudioTracks(tracks, sel) => {
                     state.audio_tracks = tracks;
@@ -551,7 +607,9 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         let step_ms = (state.store.settings.seek_step_s as i64) * 1000;
                         match code {
                             0 => {
-                                if state.is_playing {
+                                if state.playback_completed {
+                                    cmds.extend(state.replay_current(now));
+                                } else if state.is_playing {
                                     state.is_playing = false;
                                     cmds.push(AppCmd::Pause);
                                 } else {
@@ -568,6 +626,24 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                                 let t = (state.position_ms + step_ms).min(state.duration_ms.max(0));
                                 state.position_ms = t;
                                 cmds.push(AppCmd::SeekTo(t));
+                            }
+                            -2 => {
+                                if state.queue.len() > 1 {
+                                    cmds.extend(state.play_prev(now));
+                                } else {
+                                    let t = (state.position_ms - step_ms).max(0);
+                                    state.position_ms = t;
+                                    cmds.push(AppCmd::SeekTo(t));
+                                }
+                            }
+                            2 => {
+                                if state.queue.len() > 1 {
+                                    cmds.extend(state.play_next(now, false));
+                                } else {
+                                    let t = (state.position_ms + step_ms).min(state.duration_ms.max(0));
+                                    state.position_ms = t;
+                                    cmds.push(AppCmd::SeekTo(t));
+                                }
                             }
                             _ => {}
                         }
@@ -886,6 +962,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 }
                 AppCmd::Pause => call_java_void(&vm, activity.as_ref(), "onPausePlayer"),
                 AppCmd::Resume => call_java_void(&vm, activity.as_ref(), "onResumePlayer"),
+                AppCmd::Replay => call_java_void(&vm, activity.as_ref(), "onReplayPlayer"),
                 AppCmd::Stop => {
                     ass_comp.clear_embedded_fonts();
                     if let Some(vp) = video_pass.as_mut() {
@@ -948,6 +1025,15 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 }
                 AppCmd::PromptAddSmb => call_java_void(&vm, activity.as_ref(), "onPromptAddSmb"),
                 AppCmd::PromptOpenUrl => call_java_void(&vm, activity.as_ref(), "onPromptOpenUrl"),
+                AppCmd::PromptCreatePlaylist => call_java_void(&vm, activity.as_ref(), "onPromptCreatePlaylist"),
+                AppCmd::PromptVideoMenu { key, title, path, uri, is_url } => {
+                    let mut packed = String::new();
+                    for pl in &state.store.playlists {
+                        let c = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+                        packed.push_str(&format!("{}\t{}\n", c(&pl.id), c(&pl.name)));
+                    }
+                    call_java_prompt_video_menu(&vm, activity.as_ref(), &packed, &key, &title, &path, &uri, is_url);
+                }
                 AppCmd::RequestStoragePermission => call_java_void(&vm, activity.as_ref(), "onRequestStoragePermission"),
                 AppCmd::RequestAllFilesAccess => call_java_void(&vm, activity.as_ref(), "onRequestAllFilesAccess"),
                 AppCmd::OpenVaultTab => {
@@ -1428,6 +1514,41 @@ fn call_java_enroll_bio(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, key
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn call_java_prompt_video_menu(
+    vm: &JavaVM,
+    act: Option<&Global<JObject<'static>>>,
+    packed_playlists: &str,
+    key: &str,
+    title: &str,
+    path: &str,
+    uri: &str,
+    is_url: bool,
+) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let jp = env.new_string(packed_playlists)?;
+        let jk = env.new_string(key)?;
+        let jt = env.new_string(title)?;
+        let jpa = env.new_string(path)?;
+        let ju = env.new_string(uri)?;
+        let _ = env.call_method(
+            a,
+            jni_str!("onPromptVideoMenu"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V"),
+            &[
+                JValue::Object(&jp),
+                JValue::Object(&jk),
+                JValue::Object(&jt),
+                JValue::Object(&jpa),
+                JValue::Object(&ju),
+                JValue::Bool(is_url),
+            ],
+        );
+        Ok(())
+    });
+}
+
 // --- JNI Exports ---
 
 #[unsafe(no_mangle)]
@@ -1811,6 +1932,78 @@ pub extern "system" fn Java_dev_videors_app_MainActivity_nativeToast<'l>(
     let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
         let m: String = msg.mutf8_chars(env)?.into();
         send(Msg::Toast(m));
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativePlaybackCompleted<'l>(
+    _env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) {
+    send(Msg::PlaybackCompleted);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeCreatePlaylist<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    name: JString<'l>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let n: String = name.mutf8_chars(env)?.into();
+        send(Msg::PlaylistCreate(n));
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeAddToPlaylist<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    pl_id: JString<'l>,
+    new_name: JString<'l>,
+    key: JString<'l>,
+    title: JString<'l>,
+    path: JString<'l>,
+    uri: JString<'l>,
+    is_url: jboolean,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let pid: String = pl_id.mutf8_chars(env)?.into();
+        let nn: String = new_name.mutf8_chars(env)?.into();
+        let k: String = key.mutf8_chars(env)?.into();
+        let t: String = title.mutf8_chars(env)?.into();
+        let p: String = path.mutf8_chars(env)?.into();
+        let u: String = uri.mutf8_chars(env)?.into();
+        send(Msg::PlaylistAdd {
+            pl_id: pid,
+            new_name: nn,
+            entry: PlaylistEntry { key: k, title: t, path: p, uri: u, is_url, is_vault: false },
+        });
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativeQueuePlayNext<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    key: JString<'l>,
+    title: JString<'l>,
+    path: JString<'l>,
+    uri: JString<'l>,
+    is_url: jboolean,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let k: String = key.mutf8_chars(env)?.into();
+        let t: String = title.mutf8_chars(env)?.into();
+        let p: String = path.mutf8_chars(env)?.into();
+        let u: String = uri.mutf8_chars(env)?.into();
+        send(Msg::QueuePlayNext(PlaylistEntry { key: k, title: t, path: p, uri: u, is_url, is_vault: false }));
         Ok(())
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>();
