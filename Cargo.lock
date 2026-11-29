@@ -624,7 +624,6 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "rav1d"
 version = "1.1.1"
-source = "git+https://github.com/memorysafety/rav1d#2e7216c20ac2a75de204d6c8d7268b75a45959b4"
 dependencies = [
  "assert_matches",
  "atomig",
@@ -965,7 +964,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "android_logger",
@@ -982,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "video-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hmac",
  "md-5",
@@ -992,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "video-draw"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1000,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "video-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",

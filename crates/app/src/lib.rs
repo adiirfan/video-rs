@@ -714,6 +714,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                                 v,
                                 frame.is_bt2020(),
                                 frame.is_full_range(),
+                                frame.cdef_meta(),
+                                frame.grain(),
                             );
                         }
                     }

@@ -1,13 +1,20 @@
-//! Pure-Rust `rav1d` (ARM64 NEON assembly) AV1 decoder with zero-copy GPU plane handoff.
+//! Pure-Rust `rav1d` (ARM64 NEON assembly) AV1 decoder with Hybrid CPU+GPU CDEF offload
+//! and zero-copy GPU plane handoff.
 //!
 //! Used automatically when Android's hardware/system `MediaPlayer` cannot decode an AV1 stream
 //! (such as 4K 10-bit AV1 on Snapdragon 845 where Android's `media.swcodec` caps at 2048px).
-//! Decoded `Dav1dPicture` planes stay refcounted in `rav1d`'s internal pool and upload directly
-//! to OpenGL ES 3.0 (`GL_R8` or `GL_R16UI`) via `GL_UNPACK_ROW_LENGTH` with zero CPU conversion.
+//!
+//! Hybrid M1 architecture (zero reference-frame drift):
+//! - Reference frames (`refresh_frame_flags != 0`): 100% ARM64 NEON CDEF + LR on CPU (bit-exact).
+//! - Non-reference frames (`refresh_frame_flags == 0`): CPU skips `cdef.fb` + `LR`, runs only fast
+//!   NEON `cdef.dir` + `adjust_strength`, and exports compact `RGBA8UI` Y & UV CDEF maps to the
+//!   OpenGL ES 3.0 `YUV8`/`YUV10` display fragment shader (runs in parallel on GPU with 0 readback).
+//! - Film grain (`100%` of frames): skipped on CPU (`apply_grain = 0`) and synthesized on GPU.
 
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
+use rav1d::hybrid_gpu;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
 use rav1d::include::dav1d::headers::{
@@ -22,10 +29,20 @@ use rav1d::src::lib::{
 
 const EAGAIN_CODE: i32 = -(libc::EAGAIN as i32);
 
+/// Per-frame compact `RGBA8UI` CDEF maps `(dir, pri, sec, damping)` for non-reference frames.
+pub struct CdefMeta {
+    pub size: (u32, u32), // (bw8, bh8)
+    pub y: Vec<u8>,
+    pub uv: Vec<u8>,
+}
+
 /// Zero-copy handle to a decoded `rav1d` planar YUV frame (`8`-bit or `10`/`12`-bit).
 /// Dropping this struct returns the buffer straight to `rav1d`'s internal picture pool.
 pub struct Av1Frame {
     pic: Dav1dPicture,
+    cdef_meta: Option<CdefMeta>,
+    grain_seed: u32,
+    grain_amp: f32,
 }
 
 // SAFETY: `Dav1dPicture` owns thread-safe refcounted plane memory (`RawArc<Rav1dPictureData>`)
@@ -33,6 +50,34 @@ pub struct Av1Frame {
 unsafe impl Send for Av1Frame {}
 
 impl Av1Frame {
+    fn from_pic(pic: Dav1dPicture, hybrid_enabled: bool) -> Self {
+        let mut cdef_meta = None;
+        let mut grain_seed = 0u32;
+        let mut grain_amp = 0.0f32;
+
+        if let Some(fh_ptr) = pic.frame_hdr {
+            // SAFETY: `frame_hdr` and `seq_hdr` are valid for the lifetime of `Dav1dPicture`.
+            let fh = unsafe { fh_ptr.as_ref() };
+            let has_cdef = pic.seq_hdr.is_some_and(|sh| unsafe { sh.as_ref().cdef != 0 });
+            if hybrid_enabled && has_cdef && fh.refresh_frame_flags == 0 {
+                let bw8 = (pic.p.w.max(0) as usize).div_ceil(8);
+                let bh8 = (pic.p.h.max(0) as usize).div_ceil(8);
+                if bw8 > 0 && bh8 > 0 {
+                    let (y, uv) = hybrid_gpu::copy_frame_meta_yuv(fh.frame_offset as u32, bw8, bh8);
+                    cdef_meta = Some(CdefMeta { size: (bw8 as u32, bh8 as u32), y, uv });
+                }
+            }
+            if fh.film_grain.present != 0 && fh.film_grain.data.num_y_points > 0 {
+                let n = (fh.film_grain.data.num_y_points as usize).min(14);
+                let sum: u32 = fh.film_grain.data.y_points[..n].iter().map(|p| p[1] as u32).sum();
+                let avg = (sum as f32) / (n as f32 * 255.0);
+                grain_seed = fh.film_grain.data.seed;
+                grain_amp = (avg * 0.065).clamp(0.0, 0.06);
+            }
+        }
+        Self { pic, cdef_meta, grain_seed, grain_amp }
+    }
+
     pub fn width(&self) -> u32 {
         self.pic.p.w.max(0) as u32
     }
@@ -47,6 +92,14 @@ impl Av1Frame {
 
     pub fn pts_us(&self) -> i64 {
         self.pic.m.timestamp
+    }
+
+    pub fn cdef_meta(&self) -> Option<(&[u8], &[u8], (u32, u32))> {
+        self.cdef_meta.as_ref().map(|m| (m.y.as_slice(), m.uv.as_slice(), m.size))
+    }
+
+    pub fn grain(&self) -> (u32, f32) {
+        (self.grain_seed, self.grain_amp)
     }
 
     pub fn uv_size(&self) -> (u32, u32) {
@@ -119,6 +172,7 @@ impl Drop for Av1Frame {
 
 pub struct Av1Decoder {
     ctx: Option<Dav1dContext>,
+    hybrid_enabled: bool,
 }
 
 // SAFETY: `Av1Decoder` is accessed exclusively from one owner (protected by a `Mutex` or owned by
@@ -126,15 +180,18 @@ pub struct Av1Decoder {
 unsafe impl Send for Av1Decoder {}
 
 impl Av1Decoder {
-    /// Open a `rav1d` decoder tuned for smooth zero-drop FPS and bounded memory:
-    /// - 4K (`>= 2560px` wide or `>= 1440px` tall): `n_threads = 6`, `max_frame_delay = 3`
-    ///   (sustains full real-time 4K 10-bit frame rate without VLC's 740 MB ringbuffer).
-    /// - `<= 1080p`: `n_threads = 4`, `max_frame_delay = 2` (keeps work on the big cores).
-    /// - `apply_grain = 0`: skips costly CPU film grain synthesis.
+    /// Open a `rav1d` decoder tuned for smooth zero-drop FPS and Hybrid Non-Ref GPU CDEF offload:
+    /// - 4K (`>= 2560px` wide or `>= 1440px` tall): `n_threads = 7`, `max_frame_delay = 4`.
+    /// - `<= 1080p`: `n_threads = 4`, `max_frame_delay = 2`.
+    /// - `hybrid_mode = 1` for `>= 1080p`: offloads non-ref CDEF + LR to GLES 3.0 Fused Shader.
+    /// - `apply_grain = 0`: skips CPU film grain (synthesized in GLES fragment shader instead).
     pub fn open(width: u32, height: u32) -> Result<Self, String> {
         let is_uhd = width >= 2560 || height >= 1440;
+        let hybrid_enabled = width >= 1920 || height >= 1080;
         let n_threads = if is_uhd { 7 } else { 4 };
         let max_frame_delay = if is_uhd { 4 } else { 2 };
+
+        hybrid_gpu::set_hybrid_mode(u8::from(hybrid_enabled));
 
         let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
         let mut ctx: Option<Dav1dContext> = None;
@@ -146,13 +203,14 @@ impl Av1Decoder {
             s.apply_grain = 0;
             let rc = dav1d_open(NonNull::new(&mut ctx), NonNull::new(&mut s));
             if rc.0 < 0 || ctx.is_none() {
+                hybrid_gpu::set_hybrid_mode(0);
                 return Err(format!("rav1d_open failed ({})", rc.0));
             }
         }
         log::info!(
-            "rav1d opened for {width}x{height} (n_threads={n_threads}, max_frame_delay={max_frame_delay}, apply_grain=0)"
+            "rav1d opened for {width}x{height} (n_threads={n_threads}, max_frame_delay={max_frame_delay}, hybrid_gpu_cdef={hybrid_enabled})"
         );
-        Ok(Self { ctx })
+        Ok(Self { ctx, hybrid_enabled })
     }
 
     /// Feed one compressed AV1 OBU packet (from `MediaExtractor`) and collect ready frames
@@ -178,7 +236,7 @@ impl Av1Decoder {
                     // A second consecutive call would flip `rav1d` into drain mode and serialize threads!
                     let mut pic = Dav1dPicture::default();
                     if dav1d_get_picture(Some(ctx), NonNull::new(&mut pic)).0 == 0 {
-                        out.push(Av1Frame { pic });
+                        out.push(Av1Frame::from_pic(pic, self.hybrid_enabled));
                     }
                     break;
                 } else if rc.0 == EAGAIN_CODE {
@@ -186,7 +244,7 @@ impl Av1Decoder {
                     let mut pic = Dav1dPicture::default();
                     let grc = dav1d_get_picture(Some(ctx), NonNull::new(&mut pic));
                     if grc.0 == 0 {
-                        out.push(Av1Frame { pic });
+                        out.push(Av1Frame::from_pic(pic, self.hybrid_enabled));
                     } else {
                         dav1d_data_unref(NonNull::new(&mut data));
                         break;
@@ -206,7 +264,7 @@ impl Av1Decoder {
             let mut pic = Dav1dPicture::default();
             let rc = unsafe { dav1d_get_picture(Some(ctx), NonNull::new(&mut pic)) };
             if rc.0 == 0 {
-                out.push(Av1Frame { pic });
+                out.push(Av1Frame::from_pic(pic, self.hybrid_enabled));
             } else {
                 break;
             }
@@ -229,5 +287,6 @@ impl Drop for Av1Decoder {
                 dav1d_close(NonNull::new(&mut self.ctx));
             }
         }
+        hybrid_gpu::set_hybrid_mode(0);
     }
 }

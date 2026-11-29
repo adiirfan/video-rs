@@ -18,4 +18,4 @@ jni = "0.22"
 log = "0.4"
 android_logger = "0.15"
 libc = "0.2"
-rav1d = { git = "https://github.com/memorysafety/rav1d" }
+rav1d = { path = "../../third_party/rav1d" }
