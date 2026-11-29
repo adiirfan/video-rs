@@ -48,6 +48,7 @@ import android.text.InputType;
 import android.util.Log;
 import android.util.Rational;
 import android.util.Size;
+import android.view.Display;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -101,6 +102,9 @@ public class MainActivity extends Activity {
     private boolean mediaPrepared = false;
     private int videoW = 16;
     private int videoH = 9;
+    private volatile boolean highRefreshRate = true;
+    private volatile boolean autoPipEnabled = true;
+    private float targetDisplayHz = 0f;
 
     private final BroadcastReceiver pipReceiver = new BroadcastReceiver() {
         @Override
@@ -156,9 +160,65 @@ public class MainActivity extends Activity {
         });
 
         surfaceView = new SurfaceView(this) {
+            private boolean pinching = false;
+            private boolean suppressSingleUntilDown = false;
+            private float pinchStartSpan = 1f;
+            private float lastPinchScale = 1f;
+
             @Override
             public boolean onTouchEvent(MotionEvent ev) {
                 int act = ev.getActionMasked();
+                int count = ev.getPointerCount();
+
+                if (act == MotionEvent.ACTION_DOWN) {
+                    pinching = false;
+                    suppressSingleUntilDown = false;
+                }
+
+                if (act == MotionEvent.ACTION_POINTER_DOWN && count >= 2) {
+                    float dx = ev.getX(1) - ev.getX(0);
+                    float dy = ev.getY(1) - ev.getY(0);
+                    pinchStartSpan = Math.max(16f, (float) Math.hypot(dx, dy));
+                    lastPinchScale = 1f;
+                    pinching = true;
+                    suppressSingleUntilDown = true;
+                    float mx = (ev.getX(0) + ev.getX(1)) * 0.5f;
+                    float my = (ev.getY(0) + ev.getY(1)) * 0.5f;
+                    nativePinch(0, 1f, mx, my);
+                    return true;
+                }
+
+                if (pinching) {
+                    if (act == MotionEvent.ACTION_MOVE && count >= 2) {
+                        float dx = ev.getX(1) - ev.getX(0);
+                        float dy = ev.getY(1) - ev.getY(0);
+                        float span = Math.max(8f, (float) Math.hypot(dx, dy));
+                        lastPinchScale = span / pinchStartSpan;
+                        float mx = (ev.getX(0) + ev.getX(1)) * 0.5f;
+                        float my = (ev.getY(0) + ev.getY(1)) * 0.5f;
+                        nativePinch(1, lastPinchScale, mx, my);
+                        return true;
+                    }
+                    if (act == MotionEvent.ACTION_POINTER_UP && count <= 2
+                            || act == MotionEvent.ACTION_UP
+                            || act == MotionEvent.ACTION_CANCEL) {
+                        pinching = false;
+                        nativePinch(2, lastPinchScale, ev.getX(), ev.getY());
+                        if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                            suppressSingleUntilDown = false;
+                        }
+                        return true;
+                    }
+                    return true;
+                }
+
+                if (suppressSingleUntilDown) {
+                    if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                        suppressSingleUntilDown = false;
+                    }
+                    return true;
+                }
+
                 int kind = -1;
                 if (act == MotionEvent.ACTION_DOWN) kind = 0;
                 else if (act == MotionEvent.ACTION_MOVE) kind = 1;
@@ -174,12 +234,19 @@ public class MainActivity extends Activity {
         surfaceView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { nativeSurfaceReady(holder.getSurface()); }
-            @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) { nativeSurfaceReady(holder.getSurface()); }
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                nativeSurfaceReady(holder.getSurface());
+                applyRefreshRate();
+            }
+            @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) {
+                nativeSurfaceReady(holder.getSurface());
+                applyRefreshRate();
+            }
             @Override public void surfaceDestroyed(SurfaceHolder holder) { nativeSurfaceDestroyed(); }
         });
         root.addView(surfaceView);
         setContentView(root);
+        applyRefreshRate();
 
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -195,6 +262,12 @@ public class MainActivity extends Activity {
         frameThread.start();
         frameHandler = new Handler(frameThread.getLooper());
         handleExternalIntent(getIntent());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        applyRefreshRate();
     }
 
     @Override
@@ -233,7 +306,7 @@ public class MainActivity extends Activity {
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
         // Auto-enter Picture-in-Picture when pressing Home while video is playing!
-        if (mediaActive && mediaPrepared) {
+        if (autoPipEnabled && mediaActive && mediaPrepared) {
             if (av1Player != null && av1Player.isPlaying()) {
                 onEnterPip();
             } else if (player != null) {
@@ -608,9 +681,103 @@ public class MainActivity extends Activity {
                 .setAspectRatio(new Rational(rw, rh))
                 .setActions(actions);
         if (Build.VERSION.SDK_INT >= 31) {
-            b.setAutoEnterEnabled(mediaActive && playing);
+            b.setAutoEnterEnabled(autoPipEnabled && mediaActive && playing);
         }
         return b.build();
+    }
+
+    public void onApplySettings(boolean highHz, boolean autoPip) {
+        highRefreshRate = highHz;
+        autoPipEnabled = autoPip;
+        main.post(() -> {
+            applyRefreshRate();
+            if (mediaActive && mediaPrepared) {
+                boolean playing = (av1Player != null && av1Player.isPlaying())
+                        || (player != null && safeIsPlaying(player));
+                updatePipParams(playing);
+            }
+        });
+    }
+
+    private static boolean safeIsPlaying(MediaPlayer mp) {
+        try { return mp.isPlaying(); } catch (RuntimeException e) { return false; }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyRefreshRate() {
+        try {
+            Display display = Build.VERSION.SDK_INT >= 30
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (display == null) return;
+            Display.Mode cur = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (modes == null || modes.length == 0) return;
+
+            Display.Mode best = cur;
+            int cw = cur != null ? cur.getPhysicalWidth() : 0;
+            int ch = cur != null ? cur.getPhysicalHeight() : 0;
+            if (highRefreshRate) {
+                float maxHz = -1f;
+                for (Display.Mode m : modes) {
+                    if (cw > 0 && (m.getPhysicalWidth() != cw || m.getPhysicalHeight() != ch)) {
+                        continue;
+                    }
+                    if (m.getRefreshRate() > maxHz) {
+                        maxHz = m.getRefreshRate();
+                        best = m;
+                    }
+                }
+                if (maxHz < 0f) {
+                    for (Display.Mode m : modes) {
+                        if (m.getRefreshRate() > maxHz) {
+                            maxHz = m.getRefreshRate();
+                            best = m;
+                        }
+                    }
+                }
+            } else {
+                float bestDiff = Float.MAX_VALUE;
+                for (Display.Mode m : modes) {
+                    if (cw > 0 && (m.getPhysicalWidth() != cw || m.getPhysicalHeight() != ch)) {
+                        continue;
+                    }
+                    float diff = Math.abs(m.getRefreshRate() - 60f);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        best = m;
+                    }
+                }
+            }
+
+            if (best != null) {
+                float hz = best.getRefreshRate();
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                if (lp.preferredDisplayModeId != best.getModeId()
+                        || Math.abs(lp.preferredRefreshRate - hz) > 0.1f) {
+                    lp.preferredDisplayModeId = best.getModeId();
+                    lp.preferredRefreshRate = hz;
+                    getWindow().setAttributes(lp);
+                }
+                if (Build.VERSION.SDK_INT >= 30 && surfaceView != null) {
+                    Surface s = surfaceView.getHolder().getSurface();
+                    if (s != null && s.isValid()) {
+                        if (Build.VERSION.SDK_INT >= 31) {
+                            s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                    Surface.CHANGE_FRAME_RATE_ALWAYS);
+                        } else {
+                            s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                        }
+                    }
+                }
+                if (Math.abs(targetDisplayHz - hz) > 0.1f) {
+                    targetDisplayHz = hz;
+                    Log.i("VideoRs", String.format(
+                            "Display refresh rate -> %.1f Hz (modeId=%d, highHz=%b, modes=%d)",
+                            hz, best.getModeId(), highRefreshRate, modes.length));
+                }
+            }
+        } catch (RuntimeException ignored) {}
     }
 
     private RemoteAction makePipAction(int code, String title, int iconRes, int reqCode) {
@@ -1284,6 +1451,7 @@ public class MainActivity extends Activity {
     public static native void nativeSurfaceDestroyed();
     public static native void nativeInsets(float top, float bottom);
     public static native void nativeTouch(int kind, float x, float y);
+    public static native void nativePinch(int phase, float scale, float midX, float midY);
     public static native void nativeBack();
     public static native void nativeVideoFrame();
     public static native void nativePlaybackState(boolean playing, boolean buffering, long posMs, long durMs, int vidW, int vidH);

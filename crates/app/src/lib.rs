@@ -50,6 +50,12 @@ enum Msg {
         x: f32,
         y: f32,
     },
+    Pinch {
+        phase: i32,
+        scale: f32,
+        mid_x: f32,
+        mid_y: f32,
+    },
     Back,
     VideoFrameReady,
     Av1Mode(bool),
@@ -126,6 +132,9 @@ struct Av1Bridge {
     /// Single-slot mailbox handed to the GL render thread on presentation tick.
     pending_gl: Mutex<Option<Av1Frame>>,
     abort: std::sync::atomic::AtomicBool,
+    hybrid_gpu: std::sync::atomic::AtomicBool,
+    uhd_threads: std::sync::atomic::AtomicI32,
+    uhd_delay: std::sync::atomic::AtomicI32,
 }
 
 static AV1: OnceLock<Av1Bridge> = OnceLock::new();
@@ -136,6 +145,9 @@ fn av1_bridge() -> &'static Av1Bridge {
         fifo: (Mutex::new(VecDeque::with_capacity(4)), Condvar::new()),
         pending_gl: Mutex::new(None),
         abort: std::sync::atomic::AtomicBool::new(false),
+        hybrid_gpu: std::sync::atomic::AtomicBool::new(true),
+        uhd_threads: std::sync::atomic::AtomicI32::new(7),
+        uhd_delay: std::sync::atomic::AtomicI32::new(4),
     })
 }
 
@@ -202,10 +214,12 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
     let mut st_jarray: Option<Global<JFloatArray<'static>>> = None;
 
     loop {
+        let (sw_pre, sh_pre) = (screen.0 as f32, screen.1 as f32);
+        let fling_active = state.needs_scroll_frame(sw_pre, sh_pre, density, top_ins, bot_ins);
         let msgs: Vec<Msg> = {
             let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
-            if q.is_empty() && !dirty && !video_frame_pending {
+            if q.is_empty() && !dirty && !video_frame_pending && !av1_frame_pending && !fling_active {
                 // Strictly frame-driven when playing with OSD hidden: wake on SurfaceTexture
                 // onFrameAvailable (1:1 with decoded frames) instead of spinning at 30 Hz.
                 let wait_ms = if state.osd_visible
@@ -235,6 +249,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         .map(|t| LocalStore::from_text(&t))
                         .unwrap_or_else(|_| LocalStore::from_text(""));
                     state.store = store;
+                    cmds.push(AppCmd::SyncSettings);
                     cmds.push(AppCmd::RefreshLocal);
                     dirty = true;
                 }
@@ -279,10 +294,15 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     let (sw, sh) = (screen.0 as f32, screen.1 as f32);
                     match kind {
                         0 => cmds.extend(state.touch_down(x, y, sw, sh, density, top_ins, bot_ins, now)),
-                        1 => cmds.extend(state.touch_move(x, y, sw, sh, density, bot_ins, now)),
+                        1 => cmds.extend(state.touch_move(x, y, sw, sh, density, top_ins, bot_ins, now)),
                         2 | 3 => cmds.extend(state.touch_up(x, y, sw, sh, density, top_ins, bot_ins, now)),
                         _ => {}
                     }
+                    dirty = true;
+                }
+                Msg::Pinch { phase, scale, mid_x, mid_y } => {
+                    let (sw, sh) = (screen.0 as f32, screen.1 as f32);
+                    cmds.extend(state.pinch_event(phase, scale, mid_x, mid_y, sw, sh, density, top_ins, bot_ins, now));
                     dirty = true;
                 }
                 Msg::Back => {
@@ -328,7 +348,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         state.video_w = vid_w;
                         state.video_h = vid_h;
                     }
-                    if playing && now >= last_pos_save + Duration::from_secs(5) {
+                    if playing && state.store.settings.resume_enabled && now >= last_pos_save + Duration::from_secs(5) {
                         last_pos_save = now;
                         state.store.save_position(&state.playing_key, state.position_ms, state.duration_ms);
                         let _ = std::fs::write(data_dir.join("store.txt"), state.store.to_text());
@@ -474,14 +494,22 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     } else {
                         title
                     };
-                    let resume_ms = state.store.resume.get(&url).map_or(0, |&(p, _)| p);
+                    let resume_ms = if state.store.settings.resume_enabled {
+                        state.store.resume.get(&url).map_or(0, |&(p, _)| p)
+                    } else {
+                        0
+                    };
                     state.open_player_reset(url.clone(), disp.clone(), now);
                     cmds.push(AppCmd::PlayUrl { url, title: disp, resume_ms, is_hls });
                     dirty = true;
                 }
                 Msg::OpenExternalIntent { uri, path, title } => {
                     let key = if !path.is_empty() { path.clone() } else { uri.clone() };
-                    let resume_ms = state.store.resume.get(&key).map_or(0, |&(p, _)| p);
+                    let resume_ms = if state.store.settings.resume_enabled {
+                        state.store.resume.get(&key).map_or(0, |&(p, _)| p)
+                    } else {
+                        0
+                    };
                     let is_net = uri.starts_with("http://") || uri.starts_with("https://");
                     state.open_player_reset(key, title.clone(), now);
                     if is_net {
@@ -501,6 +529,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 }
                 Msg::PipAction(code) => {
                     if state.screen == Screen::Player {
+                        let step_ms = (state.store.settings.seek_step_s as i64) * 1000;
                         match code {
                             0 => {
                                 if state.is_playing {
@@ -512,12 +541,12 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                                 }
                             }
                             -1 => {
-                                let t = (state.position_ms - 10_000).max(0);
+                                let t = (state.position_ms - step_ms).max(0);
                                 state.position_ms = t;
                                 cmds.push(AppCmd::SeekTo(t));
                             }
                             1 => {
-                                let t = (state.position_ms + 10_000).min(state.duration_ms.max(0));
+                                let t = (state.position_ms + step_ms).min(state.duration_ms.max(0));
                                 state.position_ms = t;
                                 cmds.push(AppCmd::SeekTo(t));
                             }
@@ -533,6 +562,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
             }
         }
 
+        let (sw_t, sh_t) = (screen.0 as f32, screen.1 as f32);
+        if state.tick_scroll(now, sw_t, sh_t, density, top_ins, bot_ins) {
+            dirty = true;
+        }
         let ui_sig_before = (
             state.osd_visible,
             state.toast.is_some(),
@@ -675,6 +708,15 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 AppCmd::PersistStore => {
                     let _ = std::fs::write(data_dir.join("store.txt"), state.store.to_text());
                 }
+                AppCmd::SyncSettings => {
+                    let cfg = &state.store.settings;
+                    let (t, d) = cfg.av1_profile.uhd_threads_delay();
+                    let b = av1_bridge();
+                    b.hybrid_gpu.store(cfg.av1_hybrid_gpu, std::sync::atomic::Ordering::Relaxed);
+                    b.uhd_threads.store(t, std::sync::atomic::Ordering::Relaxed);
+                    b.uhd_delay.store(d, std::sync::atomic::Ordering::Relaxed);
+                    call_java_settings(&vm, activity.as_ref(), cfg.high_refresh_rate, cfg.auto_pip);
+                }
             }
         }
 
@@ -763,6 +805,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                                     state.sub_delay_ms,
                                     vrect.2.max(1.0) as u32,
                                     vrect.3.max(1.0) as u32,
+                                    state.store.settings.sub_scale_pct,
                                 ) {
                                     if changed {
                                         if sw == 0 {
@@ -788,9 +831,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         r.begin_frame();
                         batch.clear();
 
+                        let fast_fling = state.is_fast_flinging(density);
                         let mut needed_thumbs: Vec<String> = Vec::new();
                         draw_ui(g.gl(), r, &mut batch, &state, screen, density, top_ins, bot_ins, |key| {
-                            if !thumb_inflight.contains(key) && needed_thumbs.len() < 4 {
+                            if !fast_fling && !thumb_inflight.contains(key) && needed_thumbs.len() < 4 {
                                 needed_thumbs.push(key.to_string());
                             }
                         });
@@ -811,7 +855,14 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     if let Err(e) = g.swap() {
                         log::error!("Video GL swap failed: {e}");
                     }
-                    dirty = wants_redraw;
+                    let keep_anim = state.needs_scroll_frame(
+                        screen.0 as f32,
+                        screen.1 as f32,
+                        density,
+                        top_ins,
+                        bot_ins,
+                    );
+                    dirty = wants_redraw || keep_anim;
                 } else {
                     dirty = false;
                 }
@@ -976,6 +1027,24 @@ fn request_java_thumb(vm: &JavaVM, act: Option<&Global<JObject<'static>>>, key: 
     });
 }
 
+fn call_java_settings(
+    vm: &JavaVM,
+    act: Option<&Global<JObject<'static>>>,
+    high_refresh_rate: bool,
+    auto_pip: bool,
+) {
+    let Some(a) = act else { return };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let _ = env.call_method(
+            a,
+            jni_str!("onApplySettings"),
+            jni_sig!("(ZZ)V"),
+            &[JValue::Bool(high_refresh_rate), JValue::Bool(auto_pip)],
+        );
+        Ok(())
+    });
+}
+
 // --- JNI Exports ---
 
 #[unsafe(no_mangle)]
@@ -1042,6 +1111,18 @@ pub extern "system" fn Java_dev_videors_app_MainActivity_nativeTouch<'l>(
     y: jfloat,
 ) {
     send(Msg::Touch { kind, x, y });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_videors_app_MainActivity_nativePinch<'l>(
+    _env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    phase: jint,
+    scale: jfloat,
+    mid_x: jfloat,
+    mid_y: jfloat,
+) {
+    send(Msg::Pinch { phase, scale, mid_x, mid_y });
 }
 
 #[unsafe(no_mangle)]
@@ -1285,7 +1366,10 @@ pub extern "system" fn Java_dev_videors_app_MainActivity_nativeAv1Open<'l>(
         cv.notify_all();
     }
     *b.pending_gl.lock().unwrap() = None;
-    match Av1Decoder::open(width.max(0) as u32, height.max(0) as u32) {
+    let hybrid = b.hybrid_gpu.load(std::sync::atomic::Ordering::Relaxed);
+    let threads = b.uhd_threads.load(std::sync::atomic::Ordering::Relaxed);
+    let delay = b.uhd_delay.load(std::sync::atomic::Ordering::Relaxed);
+    match Av1Decoder::open(width.max(0) as u32, height.max(0) as u32, hybrid, threads, delay) {
         Ok(dec) => {
             *b.dec.lock().unwrap() = Some(dec);
             send(Msg::Av1Mode(true));

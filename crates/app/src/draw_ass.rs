@@ -92,6 +92,7 @@ impl AssCompositor {
         delay_ms: i64,
         video_w: u32,
         video_h: u32,
+        scale_pct: u32,
     ) -> Option<(u32, u32, &[u8], bool)> {
         let active = doc.active_cues(time_ms, delay_ms);
         if active.is_empty() {
@@ -104,9 +105,11 @@ impl AssCompositor {
         let aspect = if video_h > 0 { video_w as f32 / video_h as f32 } else { 16.0 / 9.0 };
         let cw = video_w.clamp(320, 960);
         let ch = ((cw as f32 / aspect).round() as u32).clamp(180, 720);
+        let scale_pct = scale_pct.clamp(60, 180);
+        let user_scale = scale_pct as f32 / 100.0;
 
         // Compute cache key (if no cue has move/fade/karaoke, static cues never re-rasterize!)
-        let mut key = (cw as u64) << 32 ^ (ch as u64) << 16 ^ (active.len() as u64);
+        let mut key = (cw as u64) << 32 ^ (ch as u64) << 16 ^ (active.len() as u64) ^ ((scale_pct as u64) << 48);
         let mut animated = false;
         for a in &active {
             key = key.wrapping_mul(1_099_511_628_211) ^ (a.cue.start_ms as u64) ^ ((a.cue.end_ms as u64) << 1);
@@ -134,7 +137,7 @@ impl AssCompositor {
         let sy = ch as f32 / doc.play_res_y.max(1.0);
 
         for ac in &active {
-            self.draw_cue(ac, sx, sy, cw, ch);
+            self.draw_cue(ac, sx, sy, cw, ch, user_scale);
         }
 
         self.last_key = key;
@@ -142,7 +145,7 @@ impl AssCompositor {
         Some((self.buf_w, self.buf_h, &self.buf, true))
     }
 
-    fn draw_cue(&mut self, ac: &ActiveCue<'_>, sx: f32, sy: f32, cw: u32, ch: u32) {
+    fn draw_cue(&mut self, ac: &ActiveCue<'_>, sx: f32, sy: f32, cw: u32, ch: u32, user_scale: f32) {
         let cue = ac.cue;
         if ac.fade_alpha <= 0.01 {
             return;
@@ -170,7 +173,7 @@ impl AssCompositor {
             let mut max_h = 0.0f32;
             for sp in line {
                 let Some(font) = self.resolve_font(&sp.font_name, sp.bold) else { continue };
-                let px = (sp.font_size * sy * (sp.scale_y / 100.0)).clamp(10.0, ch as f32 * 0.45);
+                let px = (sp.font_size * sy * user_scale * (sp.scale_y / 100.0)).clamp(10.0, ch as f32 * 0.45);
                 let sf = font.as_scaled(PxScale::from(px));
                 let x_mul = sp.scale_x / 100.0;
                 for ch_c in sp.text.chars() {
@@ -228,11 +231,11 @@ impl AssCompositor {
                     Some(f) => f.clone(),
                     None => continue,
                 };
-                let px = (sp.font_size * sy * (sp.scale_y / 100.0)).clamp(10.0, ch as f32 * 0.45);
+                let px = (sp.font_size * sy * user_scale * (sp.scale_y / 100.0)).clamp(10.0, ch as f32 * 0.45);
                 let x_mul = (sp.scale_x / 100.0).clamp(0.25, 3.0);
                 let sf = font.as_scaled(PxScale { x: px * x_mul, y: px });
-                let outline_px = (sp.outline * sy).clamp(0.0, 8.0);
-                let shadow_px = (sp.shadow * sy).clamp(0.0, 10.0);
+                let outline_px = (sp.outline * sy * user_scale).clamp(0.0, 8.0);
+                let shadow_px = (sp.shadow * sy * user_scale).clamp(0.0, 10.0);
                 let rad = -sp.angle_z.to_radians();
                 let (sin_a, cos_a) = rad.sin_cos();
                 let rotated = sp.angle_z.abs() > 0.2;

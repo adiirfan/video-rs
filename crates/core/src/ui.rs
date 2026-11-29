@@ -7,7 +7,31 @@ use std::time::{Duration, Instant};
 use crate::ass::SubtitleDoc;
 use crate::hls::HlsVariant;
 use crate::mkv::MkvChapter;
-use crate::model::{AspectMode, LocalStore, SmbServer, VideoItem, format_time};
+use crate::model::{AspectMode, LocalStore, SmbServer, UserSettings, VideoItem, format_time};
+
+#[derive(Clone, Debug)]
+pub enum SettingRow {
+    Header(&'static str),
+    Item {
+        id: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        value: String,
+        active: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalGridMetrics {
+    pub cols: usize,
+    pub max_cols: usize,
+    pub pad: f32,
+    pub gap: f32,
+    pub card_w: f32,
+    pub thumb_h: f32,
+    pub meta_h: f32,
+    pub card_h: f32,
+}
 
 pub type R4 = (f32, f32, f32, f32);
 
@@ -26,6 +50,7 @@ pub enum BrowserTab {
     Local,
     Lan,
     Network,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +106,7 @@ pub enum AppCmd {
     PromptAddSmb,
     PromptOpenUrl,
     RequestStoragePermission,
+    SyncSettings,
     PersistStore,
 }
 
@@ -108,6 +134,10 @@ pub struct AppState {
     pub smb_entries: Vec<VideoItem>,
     pub smb_loading: bool,
     pub scroll_y: f32,
+    pub scroll_vel_y: f32,
+    scroll_samples: Vec<(Instant, f32)>,
+    last_tick: Instant,
+    stopped_fling_on_down: bool,
 
     // Active playback state
     pub playing_key: String,
@@ -157,6 +187,9 @@ pub struct AppState {
     drag_start_val: f32,
     last_tap: Option<(Instant, f32, f32)>,
     pointer_down: bool,
+    pinch_active: bool,
+    pinch_anchor_scale: f32,
+    pub pinch_visual_scale: f32,
 }
 
 impl AppState {
@@ -174,6 +207,10 @@ impl AppState {
             smb_entries: Vec::new(),
             smb_loading: false,
             scroll_y: 0.0,
+            scroll_vel_y: 0.0,
+            scroll_samples: Vec::with_capacity(8),
+            last_tick: now,
+            stopped_fling_on_down: false,
             playing_key: String::new(),
             playing_title: String::new(),
             playing_url: String::new(),
@@ -215,6 +252,9 @@ impl AppState {
             drag_start_val: 0.0,
             last_tap: None,
             pointer_down: false,
+            pinch_active: false,
+            pinch_anchor_scale: 1.0,
+            pinch_visual_scale: 1.0,
         }
     }
 
@@ -236,10 +276,12 @@ impl AppState {
         self.is_live = false;
         self.position_ms = 0;
         self.duration_ms = 0;
+        self.aspect = self.store.settings.default_aspect;
         self.speed = 1.0;
         self.speed_boosted = false;
         self.locked = false;
         self.drawer = None;
+        self.scroll_vel_y = 0.0;
         self.audio_tracks.clear();
         self.selected_audio = -1;
         self.sub_tracks.clear();
@@ -250,6 +292,362 @@ impl AppState {
         self.hls_variants.clear();
         self.selected_hls = None;
         self.show_osd(now);
+    }
+
+    pub fn settings_rows(&self) -> Vec<SettingRow> {
+        let cfg = &self.store.settings;
+        let hist_count = self.store.resume.len();
+        let hist_label = match hist_count {
+            0 => "EMPTY".into(),
+            1 => "1 ITEM".into(),
+            n => format!("{n} ITEMS"),
+        };
+        vec![
+            SettingRow::Header("DISPLAY & PLAYBACK"),
+            SettingRow::Item {
+                id: "high_hz",
+                title: "Highest Refresh Rate",
+                subtitle: "Unlock max display Hz (60/90/120/144 Hz)",
+                value: if cfg.high_refresh_rate { "MAX HZ".into() } else { "60 HZ".into() },
+                active: cfg.high_refresh_rate,
+            },
+            SettingRow::Item {
+                id: "aspect",
+                title: "Default Aspect Ratio",
+                subtitle: "Initial video scaling when opening a file",
+                value: cfg.default_aspect.label().into(),
+                active: true,
+            },
+            SettingRow::Item {
+                id: "resume",
+                title: "Resume Playback",
+                subtitle: "Continue from your last watched position",
+                value: if cfg.resume_enabled { "ON".into() } else { "OFF".into() },
+                active: cfg.resume_enabled,
+            },
+            SettingRow::Item {
+                id: "auto_pip",
+                title: "Auto Picture-in-Picture",
+                subtitle: "Enter floating PiP when pressing Home",
+                value: if cfg.auto_pip { "ON".into() } else { "OFF".into() },
+                active: cfg.auto_pip,
+            },
+            SettingRow::Item {
+                id: "seek_step",
+                title: "Double-Tap Seek Step",
+                subtitle: "Jump seconds for double-tap & skip buttons",
+                value: format!("{}s", cfg.seek_step_s),
+                active: true,
+            },
+            SettingRow::Item {
+                id: "boost",
+                title: "Long-Press Speed Boost",
+                subtitle: "Playback speed while holding the screen",
+                value: format!("{:.1}×", cfg.boost_speed),
+                active: true,
+            },
+            SettingRow::Header("AV1 DECODER & GPU OFFLOAD"),
+            SettingRow::Item {
+                id: "av1_gpu",
+                title: "Hybrid GPU CDEF & Film Grain",
+                subtitle: "Offload non-ref CDEF & grain to GLES GPU",
+                value: if cfg.av1_hybrid_gpu { "ON".into() } else { "OFF".into() },
+                active: cfg.av1_hybrid_gpu,
+            },
+            SettingRow::Item {
+                id: "av1_prof",
+                title: "AV1 Thread Profile",
+                subtitle: "Balance peak 4K AV1 FPS vs battery draw",
+                value: cfg.av1_profile.label().into(),
+                active: true,
+            },
+            SettingRow::Header("SUBTITLES & LIBRARY"),
+            SettingRow::Item {
+                id: "grid_cols",
+                title: "Videos Per Row",
+                subtitle: "Pinch in or out on the video list anytime",
+                value: if cfg.grid_columns == 0 {
+                    "AUTO".into()
+                } else {
+                    format!("{} / ROW", cfg.grid_columns)
+                },
+                active: true,
+            },
+            SettingRow::Item {
+                id: "sub_scale",
+                title: "Subtitle Text Scale",
+                subtitle: "Multiplier applied to ASS/SSA/SRT font size",
+                value: format!("{}%", cfg.sub_scale_pct),
+                active: true,
+            },
+            SettingRow::Item {
+                id: "clear_hist",
+                title: "Clear Watch History",
+                subtitle: "Remove all saved resume positions",
+                value: hist_label,
+                active: hist_count > 0,
+            },
+            SettingRow::Header("ABOUT"),
+            SettingRow::Item {
+                id: "about",
+                title: "Holo Video v0.2.1",
+                subtitle: "Pure-Rust OpenGL ES 3.0 · rav1d Hybrid GPU CDEF",
+                value: "RUST".into(),
+                active: true,
+            },
+        ]
+    }
+
+    pub fn local_grid_metrics(&self, content_w: f32, d: f32) -> LocalGridMetrics {
+        let wide_grid = content_w / d.max(0.5) >= 560.0;
+        let max_cols = if wide_grid { 5 } else { 4 };
+        let default_cols = if wide_grid { 3 } else { 2 };
+        let cols = if self.store.settings.grid_columns == 0 {
+            default_cols
+        } else {
+            (self.store.settings.grid_columns as usize).clamp(1, max_cols)
+        };
+        let (pad, gap, meta_h) = match cols {
+            1 => (12.0 * d, 12.0 * d, 56.0 * d),
+            2 => (12.0 * d, 10.0 * d, 52.0 * d),
+            3 => (10.0 * d, 8.0 * d, 40.0 * d),
+            _ => (8.0 * d, 6.0 * d, 26.0 * d),
+        };
+        let card_w = ((content_w - 2.0 * pad - (cols - 1) as f32 * gap) / cols as f32).max(24.0 * d);
+        let thumb_h = card_w * 0.5625;
+        let card_h = thumb_h + meta_h;
+        LocalGridMetrics { cols, max_cols, pad, gap, card_w, thumb_h, meta_h, card_h }
+    }
+
+    pub fn max_scroll_y(&self, w: f32, h: f32, d: f32, top_ins: f32, bot_ins: f32) -> f32 {
+        if self.screen == Screen::Player {
+            if let Some(dtab) = self.drawer {
+                let count = match dtab {
+                    DrawerTab::Subtitles => self.sub_tracks.len() + 3,
+                    DrawerTab::Audio => self.audio_tracks.len(),
+                    DrawerTab::Chapters => self.chapters.len(),
+                    DrawerTab::Quality => self.hls_variants.len() + 1,
+                };
+                let total_h = count as f32 * 48.0 * d + 24.0 * d;
+                let view_h = (h - top_ins - bot_ins - 96.0 * d).max(1.0);
+                return (total_h - view_h).max(0.0);
+            }
+            return 0.0;
+        }
+        let wide = w / d.max(0.5) >= 600.0;
+        let nav_w = if wide { 190.0 * d } else { 0.0 };
+        let header_h = 52.0 * d;
+        let bottom_h = if wide { 0.0 } else { 54.0 * d };
+        let content_w = w - nav_w;
+        let content_top = top_ins + header_h;
+        let content_bot = h - bot_ins - bottom_h;
+        match self.tab {
+            BrowserTab::Local => {
+                let list_top = content_top + 46.0 * d;
+                let gm = self.local_grid_metrics(content_w, d);
+                let count = self.filtered_local_videos().len();
+                let rows = count.div_ceil(gm.cols);
+                let total_h = rows as f32 * (gm.card_h + gm.gap) + gm.pad;
+                let view_h = (content_bot - list_top).max(1.0);
+                (total_h - view_h).max(0.0)
+            }
+            BrowserTab::Lan => {
+                let list_top = content_top + 8.0 * d;
+                let count = if self.smb_active_server.is_none() {
+                    self.store.smb_servers.len() + 1
+                } else {
+                    self.smb_entries.len()
+                };
+                let total_h = count as f32 * 64.0 * d + 16.0 * d;
+                let view_h = (content_bot - list_top).max(1.0);
+                (total_h - view_h).max(0.0)
+            }
+            BrowserTab::Network => {
+                let list_top = content_top + 8.0 * d;
+                let total_h = (self.store.streams.len() + 1) as f32 * 64.0 * d + 16.0 * d;
+                let view_h = (content_bot - list_top).max(1.0);
+                (total_h - view_h).max(0.0)
+            }
+            BrowserTab::Settings => {
+                let list_top = content_top + 8.0 * d;
+                let mut total_h = 16.0 * d;
+                for row in self.settings_rows() {
+                    total_h += match row {
+                        SettingRow::Header(_) => 34.0 * d,
+                        SettingRow::Item { .. } => 60.0 * d,
+                    };
+                }
+                let view_h = (content_bot - list_top).max(1.0);
+                (total_h - view_h).max(0.0)
+            }
+        }
+    }
+
+    pub fn is_scroll_animating(&self, w: f32, h: f32, d: f32, top_ins: f32, bot_ins: f32) -> bool {
+        if self.screen != Screen::Browser && self.drawer.is_none() {
+            return false;
+        }
+        if (self.pinch_visual_scale - 1.0).abs() > 0.002 && !self.pinch_active {
+            return true;
+        }
+        if self.pointer_down && self.drag == DragKind::Scroll {
+            return true;
+        }
+        if self.scroll_vel_y.abs() > 12.0 * d {
+            return true;
+        }
+        let max_s = self.max_scroll_y(w, h, d, top_ins, bot_ins);
+        self.scroll_y < -0.5 || self.scroll_y > max_s + 0.5
+    }
+
+    pub fn needs_scroll_frame(&self, w: f32, h: f32, d: f32, top_ins: f32, bot_ins: f32) -> bool {
+        !self.pointer_down && !self.pinch_active && self.is_scroll_animating(w, h, d, top_ins, bot_ins)
+    }
+
+    pub fn is_fast_flinging(&self, d: f32) -> bool {
+        self.scroll_vel_y.abs() > 900.0 * d
+    }
+
+    /// Handle two-finger pinch gestures on the Local video list (`phase`: 0=begin, 1=update, 2=end).
+    /// Pinch out (spread apart, `scale > 1`) -> larger thumbnails / fewer videos per row.
+    /// Pinch in (pinch together, `scale < 1`) -> denser grid / more videos per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pinch_event(
+        &mut self,
+        phase: i32,
+        scale: f32,
+        _mid_x: f32,
+        mid_y: f32,
+        w: f32,
+        h: f32,
+        d: f32,
+        top_ins: f32,
+        bot_ins: f32,
+        now: Instant,
+    ) -> Vec<AppCmd> {
+        let mut cmds = Vec::new();
+        if phase == 0 {
+            self.pointer_down = false;
+            self.drag = DragKind::None;
+            self.scroll_samples.clear();
+            self.stopped_fling_on_down = false;
+        }
+        if self.screen != Screen::Browser || self.tab != BrowserTab::Local || !self.has_permission {
+            if phase == 2 {
+                self.pinch_active = false;
+            }
+            return cmds;
+        }
+        match phase {
+            0 => {
+                // Cancel any active fling cleanly when a second finger touches down
+                self.scroll_vel_y = 0.0;
+                self.pinch_active = true;
+                self.pinch_anchor_scale = scale.max(0.05);
+                self.pinch_visual_scale = 1.0;
+            }
+            1 => {
+                if !self.pinch_active {
+                    self.pinch_active = true;
+                    self.pinch_anchor_scale = scale.max(0.05);
+                }
+                let wide = w / d.max(0.5) >= 600.0;
+                let nav_w = if wide { 190.0 * d } else { 0.0 };
+                let content_w = w - nav_w;
+                let list_top = top_ins + 52.0 * d + 46.0 * d;
+
+                let old_gm = self.local_grid_metrics(content_w, d);
+                let rel = (scale / self.pinch_anchor_scale.max(0.05)).clamp(0.3, 3.0);
+                let mut new_cols = old_gm.cols;
+                if rel >= 1.22 && old_gm.cols > 1 {
+                    new_cols = old_gm.cols - 1;
+                    self.pinch_anchor_scale *= 1.22;
+                } else if rel <= 0.80 && old_gm.cols < old_gm.max_cols {
+                    new_cols = old_gm.cols + 1;
+                    self.pinch_anchor_scale *= 0.80;
+                }
+
+                if new_cols != old_gm.cols {
+                    // Preserve the item row sitting under the user's fingers
+                    let local_y = (mid_y - list_top).max(0.0);
+                    let old_step = (old_gm.card_h + old_gm.gap).max(1.0);
+                    let anchor_item = ((self.scroll_y + local_y) / old_step).max(0.0) * old_gm.cols as f32;
+
+                    self.store.settings.grid_columns = new_cols as u32;
+                    let new_gm = self.local_grid_metrics(content_w, d);
+                    let new_step = (new_gm.card_h + new_gm.gap).max(1.0);
+                    let new_max = self.max_scroll_y(w, h, d, top_ins, bot_ins);
+                    self.scroll_y = ((anchor_item / new_gm.cols as f32) * new_step - local_y).clamp(0.0, new_max);
+                    self.set_toast(format!("Grid: {new_cols} / row"), now);
+                    cmds.push(AppCmd::PersistStore);
+                }
+
+                let post_rel = (scale / self.pinch_anchor_scale.max(0.05)).clamp(0.7, 1.4);
+                self.pinch_visual_scale = (1.0 + (post_rel - 1.0) * 0.28).clamp(0.92, 1.08);
+            }
+            _ => {
+                self.pinch_active = false;
+            }
+        }
+        cmds
+    }
+
+    /// Advance frame-rate-independent scroll fling & overscroll spring-back (`60/90/120/144 Hz`).
+    /// Returns `true` if `scroll_y` moved and the UI should redraw.
+    pub fn tick_scroll(&mut self, now: Instant, w: f32, h: f32, d: f32, top_ins: f32, bot_ins: f32) -> bool {
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
+        self.last_tick = now;
+
+        if self.screen != Screen::Browser && self.drawer.is_none() {
+            self.scroll_vel_y = 0.0;
+            return false;
+        }
+        let mut moved = false;
+        if !self.pinch_active && (self.pinch_visual_scale - 1.0).abs() > 0.002 {
+            let diff = self.pinch_visual_scale - 1.0;
+            let next = diff * (-18.0 * dt).exp();
+            self.pinch_visual_scale = if next.abs() < 0.002 { 1.0 } else { 1.0 + next };
+            moved = true;
+        }
+        if self.pointer_down && self.drag == DragKind::Scroll {
+            return moved;
+        }
+
+        let max_s = self.max_scroll_y(w, h, d, top_ins, bot_ins);
+        let prev = self.scroll_y;
+
+        if self.scroll_vel_y.abs() > 12.0 * d {
+            self.scroll_y += self.scroll_vel_y * dt;
+            // Smooth Android OverScroller-like exponential friction (frame-rate independent!)
+            let damp = (-4.2 * dt).exp();
+            self.scroll_vel_y *= damp;
+            if self.scroll_y < 0.0 {
+                self.scroll_y = 0.0;
+                self.scroll_vel_y = 0.0;
+            } else if self.scroll_y > max_s {
+                self.scroll_y = max_s;
+                self.scroll_vel_y = 0.0;
+            }
+            if self.scroll_vel_y.abs() <= 12.0 * d {
+                self.scroll_vel_y = 0.0;
+            }
+        } else {
+            self.scroll_vel_y = 0.0;
+        }
+
+        // Soft spring-back if overscrolled past top/bottom edge
+        if self.scroll_y < 0.0 {
+            self.scroll_y *= (-16.0 * dt).exp();
+            if self.scroll_y > -0.5 {
+                self.scroll_y = 0.0;
+            }
+        } else if self.scroll_y > max_s {
+            let over = self.scroll_y - max_s;
+            let next = over * (-16.0 * dt).exp();
+            self.scroll_y = if next < 0.5 { max_s } else { max_s + next };
+        }
+
+        moved || (self.scroll_y - prev).abs() > 0.05
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<AppCmd> {
@@ -269,7 +667,7 @@ impl AppState {
         {
             self.osd_visible = false;
         }
-        // Long-press on player canvas = live 2x speed boost!
+        // Long-press on player canvas = live speed boost (configurable in Settings)
         if self.screen == Screen::Player
             && self.pointer_down
             && !self.locked
@@ -280,9 +678,10 @@ impl AppState {
             && self.is_playing
             && now >= self.down_at + Duration::from_millis(380)
         {
+            let boost = self.store.settings.boost_speed;
             self.speed_boosted = true;
-            self.gesture_hud = Some((GestureHud::SpeedBoost(2.0), now + Duration::from_secs(60)));
-            cmds.push(AppCmd::SetSpeed(2.0));
+            self.gesture_hud = Some((GestureHud::SpeedBoost(boost), now + Duration::from_secs(60)));
+            cmds.push(AppCmd::SetSpeed(boost));
         }
         cmds
     }
@@ -300,11 +699,19 @@ impl AppState {
                 self.show_osd(now);
                 return (true, cmds);
             }
-            self.store.save_position(&self.playing_key, self.position_ms, self.duration_ms);
-            cmds.push(AppCmd::PersistStore);
+            if self.store.settings.resume_enabled {
+                self.store.save_position(&self.playing_key, self.position_ms, self.duration_ms);
+                cmds.push(AppCmd::PersistStore);
+            }
             cmds.push(AppCmd::Stop);
             self.screen = Screen::Browser;
             self.is_playing = false;
+            return (true, cmds);
+        }
+        if self.tab == BrowserTab::Settings {
+            self.tab = BrowserTab::Local;
+            self.scroll_y = 0.0;
+            self.scroll_vel_y = 0.0;
             return (true, cmds);
         }
         if self.tab == BrowserTab::Lan && self.smb_active_server.is_some() {
@@ -361,6 +768,16 @@ impl AppState {
         self.down_at = now;
         self.drag = DragKind::None;
         self.pointer_down = true;
+        self.stopped_fling_on_down = false;
+        self.scroll_samples.clear();
+        self.scroll_samples.push((now, y));
+        // Touching while list is flinging catches & stops it immediately (without triggering an accidental tap!)
+        if (self.screen == Screen::Browser || self.drawer.is_some()) && self.scroll_vel_y.abs() > 120.0 * d {
+            self.scroll_vel_y = 0.0;
+            self.stopped_fling_on_down = true;
+        } else {
+            self.scroll_vel_y = 0.0;
+        }
         let mut cmds = Vec::new();
 
         if self.screen == Screen::Player && self.osd_visible && !self.locked && self.drawer.is_none() {
@@ -378,7 +795,7 @@ impl AppState {
         cmds
     }
 
-    pub fn touch_move(&mut self, x: f32, y: f32, w: f32, h: f32, d: f32, bot_ins: f32, now: Instant) -> Vec<AppCmd> {
+    pub fn touch_move(&mut self, x: f32, y: f32, w: f32, h: f32, d: f32, top_ins: f32, bot_ins: f32, now: Instant) -> Vec<AppCmd> {
         let mut cmds = Vec::new();
         if !self.pointer_down {
             return cmds;
@@ -390,11 +807,29 @@ impl AppState {
         self.last_y = y;
 
         if self.screen == Screen::Browser || self.drawer.is_some() {
-            if self.drag == DragKind::None && dy_total.abs() > 8.0 * d {
+            // Track recent samples over a 90 ms window for silky, noise-free fling velocity
+            self.scroll_samples.push((now, y));
+            while self.scroll_samples.len() > 2
+                && now.saturating_duration_since(self.scroll_samples[0].0) > Duration::from_millis(90)
+            {
+                self.scroll_samples.remove(0);
+            }
+            if self.scroll_samples.len() > 10 {
+                self.scroll_samples.remove(0);
+            }
+
+            if self.drag == DragKind::None && dy_total.abs() > 5.0 * d {
                 self.drag = DragKind::Scroll;
             }
             if self.drag == DragKind::Scroll {
-                self.scroll_y = (self.scroll_y - dy_step).max(0.0);
+                let max_s = self.max_scroll_y(w, h, d, top_ins, bot_ins);
+                let mut delta = -dy_step;
+                // Soft rubber-band resistance if pulling past top/bottom bounds
+                if (self.scroll_y < 0.0 && delta < 0.0) || (self.scroll_y > max_s && delta > 0.0) {
+                    delta *= 0.28;
+                }
+                let over_limit = 72.0 * d;
+                self.scroll_y = (self.scroll_y + delta).clamp(-over_limit, max_s + over_limit);
             }
             return cmds;
         }
@@ -476,8 +911,32 @@ impl AppState {
             self.drag = DragKind::None;
             return cmds;
         }
+        if self.drag == DragKind::Scroll {
+            // Compute fling velocity from the rolling 90 ms touch sample window!
+            if self.scroll_samples.len() >= 2 {
+                let (t0, y0) = self.scroll_samples[0];
+                let (t1, y1) = *self.scroll_samples.last().unwrap();
+                let dt = t1.saturating_duration_since(t0).as_secs_f32();
+                // Ignore stale release if user paused finger > 110 ms before lifting
+                let since_last = now.saturating_duration_since(t1).as_secs_f32();
+                if dt >= 0.008 && since_last < 0.11 {
+                    let v = (-(y1 - y0) / dt).clamp(-11_000.0 * d, 11_000.0 * d);
+                    if v.abs() > 90.0 * d {
+                        self.scroll_vel_y = v;
+                    }
+                }
+            }
+            self.scroll_samples.clear();
+            self.last_tick = now;
+            self.drag = DragKind::None;
+            return cmds;
+        }
         if self.drag != DragKind::None {
             self.drag = DragKind::None;
+            return cmds;
+        }
+        if self.stopped_fling_on_down {
+            self.stopped_fling_on_down = false;
             return cmds;
         }
 
@@ -495,7 +954,7 @@ impl AppState {
         let header_h = 52.0 * d;
         let bottom_h = if wide { 0.0 } else { 54.0 * d };
 
-        // Bottom tab bar (portrait) or left sidebar (wide/unfolded)
+        // Bottom tab bar (portrait) or left sidebar (wide/unfolded) — 4 tabs!
         if wide && x < nav_w {
             let ty = y - (top_ins + header_h + 12.0 * d);
             if ty >= 0.0 {
@@ -504,11 +963,13 @@ impl AppState {
                     0 => Some(BrowserTab::Local),
                     1 => Some(BrowserTab::Lan),
                     2 => Some(BrowserTab::Network),
+                    3 => Some(BrowserTab::Settings),
                     _ => None,
                 };
                 if let Some(t) = new_tab {
                     self.tab = t;
                     self.scroll_y = 0.0;
+                    self.scroll_vel_y = 0.0;
                     if t == BrowserTab::Local {
                         cmds.push(AppCmd::RefreshLocal);
                     }
@@ -518,13 +979,15 @@ impl AppState {
             return cmds;
         }
         if !wide && y >= h - bot_ins - bottom_h {
-            let slot = ((x / (w / 3.0)) as usize).min(2);
+            let slot = ((x / (w / 4.0)) as usize).min(3);
             self.tab = match slot {
                 0 => BrowserTab::Local,
                 1 => BrowserTab::Lan,
-                _ => BrowserTab::Network,
+                2 => BrowserTab::Network,
+                _ => BrowserTab::Settings,
             };
             self.scroll_y = 0.0;
+            self.scroll_vel_y = 0.0;
             if self.tab == BrowserTab::Local {
                 cmds.push(AppCmd::RefreshLocal);
             }
@@ -538,6 +1001,12 @@ impl AppState {
                     BrowserTab::Local => cmds.push(AppCmd::RefreshLocal),
                     BrowserTab::Lan => cmds.push(AppCmd::PromptAddSmb),
                     BrowserTab::Network => cmds.push(AppCmd::PromptOpenUrl),
+                    BrowserTab::Settings => {
+                        self.store.settings = UserSettings::default();
+                        self.set_toast("Settings reset to defaults", now);
+                        cmds.push(AppCmd::SyncSettings);
+                        cmds.push(AppCmd::PersistStore);
+                    }
                 }
                 return cmds;
             }
@@ -582,13 +1051,14 @@ impl AppState {
                     return cmds;
                 }
 
-                // Video grid (2 columns narrow, 3 columns wide)
+                // Video grid (pinch-configurable 1..=4 portrait, 1..=5 landscape)
                 let list_top = content_top + chip_h + 6.0 * d;
-                let cols = if content_w / d >= 560.0 { 3 } else { 2 };
-                let pad = 12.0 * d;
-                let gap = 10.0 * d;
-                let card_w = (content_w - 2.0 * pad - (cols - 1) as f32 * gap) / cols as f32;
-                let card_h = card_w * 0.5625 + 52.0 * d;
+                let gm = self.local_grid_metrics(content_w, d);
+                let cols = gm.cols;
+                let pad = gm.pad;
+                let gap = gm.gap;
+                let card_w = gm.card_w;
+                let card_h = gm.card_h;
                 let rel_y = y - list_top + self.scroll_y;
                 if rel_y >= 0.0 && x >= content_x + pad {
                     let col = ((x - content_x - pad) / (card_w + gap)) as usize;
@@ -597,7 +1067,11 @@ impl AppState {
                     let list = self.filtered_local_videos();
                     if let Some(v) = list.get(idx) {
                         let key = if !v.path.is_empty() { v.path.clone() } else { v.content_uri.clone() };
-                        let resume_ms = self.store.resume.get(&key).map_or(0, |&(p, _)| p);
+                        let resume_ms = if self.store.settings.resume_enabled {
+                            self.store.resume.get(&key).map_or(0, |&(p, _)| p)
+                        } else {
+                            0
+                        };
                         let path = v.path.clone();
                         let uri = v.content_uri.clone();
                         let title = v.title.clone();
@@ -664,10 +1138,138 @@ impl AppState {
                         cmds.push(AppCmd::PersistStore);
                     } else {
                         let is_hls = st.url.to_ascii_lowercase().contains(".m3u8");
-                        let resume_ms = self.store.resume.get(&st.url).map_or(0, |&(p, _)| p);
+                        let resume_ms = if self.store.settings.resume_enabled {
+                            self.store.resume.get(&st.url).map_or(0, |&(p, _)| p)
+                        } else {
+                            0
+                        };
                         self.open_player_reset(st.url.clone(), st.title.clone(), now);
                         cmds.push(AppCmd::PlayUrl { url: st.url, title: st.title, resume_ms, is_hls });
                     }
+                }
+            }
+            BrowserTab::Settings => {
+                let list_top = content_top + 8.0 * d;
+                let rel_y = y - list_top + self.scroll_y;
+                if rel_y < 0.0 {
+                    return cmds;
+                }
+                let mut cur_y = 0.0f32;
+                let mut hit_id: Option<&'static str> = None;
+                for row in self.settings_rows() {
+                    let rh = match row {
+                        SettingRow::Header(_) => 34.0 * d,
+                        SettingRow::Item { .. } => 60.0 * d,
+                    };
+                    if rel_y >= cur_y && rel_y < cur_y + rh {
+                        if let SettingRow::Item { id, .. } = row {
+                            hit_id = Some(id);
+                        }
+                        break;
+                    }
+                    cur_y += rh;
+                }
+                if let Some(id) = hit_id {
+                    let msg: Option<String> = match id {
+                        "high_hz" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.high_refresh_rate = !cfg.high_refresh_rate;
+                            Some(if cfg.high_refresh_rate {
+                                "Refresh rate: Highest supported".into()
+                            } else {
+                                "Refresh rate: 60 Hz".into()
+                            })
+                        }
+                        "aspect" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.default_aspect = cfg.default_aspect.next();
+                            Some(format!("Default aspect: {}", cfg.default_aspect.label()))
+                        }
+                        "resume" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.resume_enabled = !cfg.resume_enabled;
+                            Some(if cfg.resume_enabled { "Resume playback: ON" } else { "Resume playback: OFF" }.into())
+                        }
+                        "auto_pip" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.auto_pip = !cfg.auto_pip;
+                            Some(if cfg.auto_pip { "Auto PiP: ON" } else { "Auto PiP: OFF" }.into())
+                        }
+                        "seek_step" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.seek_step_s = match cfg.seek_step_s {
+                                5 => 10,
+                                10 => 15,
+                                15 => 30,
+                                _ => 5,
+                            };
+                            Some(format!("Seek step: {}s", cfg.seek_step_s))
+                        }
+                        "boost" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.boost_speed = if cfg.boost_speed < 1.75 {
+                                2.0
+                            } else if cfg.boost_speed < 2.25 {
+                                2.5
+                            } else if cfg.boost_speed < 2.75 {
+                                3.0
+                            } else {
+                                1.5
+                            };
+                            Some(format!("Long-press speed: {:.1}×", cfg.boost_speed))
+                        }
+                        "av1_gpu" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.av1_hybrid_gpu = !cfg.av1_hybrid_gpu;
+                            Some(if cfg.av1_hybrid_gpu {
+                                "AV1 Hybrid GPU CDEF: ON".into()
+                            } else {
+                                "AV1 Hybrid GPU CDEF: OFF (CPU only)".into()
+                            })
+                        }
+                        "av1_prof" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.av1_profile = cfg.av1_profile.next();
+                            Some(format!("AV1 profile: {}", cfg.av1_profile.label()))
+                        }
+                        "grid_cols" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.grid_columns = match cfg.grid_columns {
+                                0 => 1,
+                                1 => 2,
+                                2 => 3,
+                                3 => 4,
+                                _ => 0,
+                            };
+                            Some(if cfg.grid_columns == 0 {
+                                "Videos per row: AUTO".into()
+                            } else {
+                                format!("Videos per row: {}", cfg.grid_columns)
+                            })
+                        }
+                        "sub_scale" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.sub_scale_pct = match cfg.sub_scale_pct {
+                                80 => 100,
+                                100 => 120,
+                                120 => 140,
+                                _ => 80,
+                            };
+                            Some(format!("Subtitle scale: {}%", cfg.sub_scale_pct))
+                        }
+                        "clear_hist" => {
+                            let n = self.store.resume.len();
+                            self.store.resume.clear();
+                            Some(format!("Cleared {n} saved resume item(s)"))
+                        }
+                        "about" => Some("Holo Video v0.2.1 · Pure-Rust GPU Player".into()),
+                        _ => None,
+                    };
+                    if let Some(m) = msg {
+                        self.set_toast(m, now);
+                    }
+                    cmds.push(AppCmd::SyncSettings);
+                    cmds.push(AppCmd::PersistStore);
                 }
             }
         }
@@ -863,36 +1465,38 @@ impl AppState {
                     self.show_osd(now);
                     return cmds;
                 }
+                let step_ms = self.store.settings.seek_step_s as i64 * 1000;
                 if (x - (cx - 104.0 * d)).abs() < 40.0 * d && self.duration_ms > 0 {
-                    let target = (self.position_ms - 10_000).max(0);
+                    let target = (self.position_ms - step_ms).max(0);
                     self.position_ms = target;
                     cmds.push(AppCmd::SeekTo(target));
-                    self.gesture_hud = Some((GestureHud::Seek { target_ms: target, delta_ms: -10_000 }, now + Duration::from_millis(800)));
+                    self.gesture_hud = Some((GestureHud::Seek { target_ms: target, delta_ms: -step_ms }, now + Duration::from_millis(800)));
                     self.show_osd(now);
                     return cmds;
                 }
                 if (x - (cx + 104.0 * d)).abs() < 40.0 * d && self.duration_ms > 0 {
-                    let target = (self.position_ms + 10_000).min(self.duration_ms);
+                    let target = (self.position_ms + step_ms).min(self.duration_ms);
                     self.position_ms = target;
                     cmds.push(AppCmd::SeekTo(target));
-                    self.gesture_hud = Some((GestureHud::Seek { target_ms: target, delta_ms: 10_000 }, now + Duration::from_millis(800)));
+                    self.gesture_hud = Some((GestureHud::Seek { target_ms: target, delta_ms: step_ms }, now + Duration::from_millis(800)));
                     self.show_osd(now);
                     return cmds;
                 }
             }
         }
 
-        // Double-tap left/right = +/- 10s jump!
+        // Double-tap left/right = +/- seek_step_s jump!
         if let Some((lt, lx, ly)) = self.last_tap
             && now.duration_since(lt) <= Duration::from_millis(300)
             && (x - lx).hypot(y - ly) < 70.0 * d
             && self.duration_ms > 0
         {
             self.last_tap = None;
+            let step_ms = self.store.settings.seek_step_s as i64 * 1000;
             let delta = if x < w * 0.42 {
-                -10_000
+                -step_ms
             } else if x > w * 0.58 {
-                10_000
+                step_ms
             } else {
                 0
             };
@@ -929,5 +1533,105 @@ impl AppState {
             }
             GestureHud::SpeedBoost(s) => format!("{s:.1}× SPEED"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fling_momentum_scrolls_smoothly_and_clamps() {
+        let mut st = AppState::new(LocalStore::default());
+        st.has_permission = true;
+        st.local_videos = (0..30)
+            .map(|i| VideoItem {
+                id: format!("{i}"),
+                title: format!("Video {i}.mp4"),
+                folder: "Movies".into(),
+                path: format!("/sdcard/Movies/v{i}.mp4"),
+                content_uri: format!("content://media/{i}"),
+                size_bytes: 10_000_000,
+                duration_ms: 120_000,
+                width: 1920,
+                height: 1080,
+                is_smb: false,
+                is_dir: false,
+                is_subtitle: false,
+                smb_server_id: None,
+            })
+            .collect();
+
+        let (w, h, d, top_ins, bot_ins) = (1080.0, 2160.0, 3.0, 72.0, 48.0);
+        let max_s = st.max_scroll_y(w, h, d, top_ins, bot_ins);
+        assert!(max_s > 500.0, "expected scrollable video grid, got max_s={max_s}");
+
+        let t0 = Instant::now();
+        st.touch_down(540.0, 1500.0, w, h, d, top_ins, bot_ins, t0);
+        st.touch_move(540.0, 1400.0, w, h, d, top_ins, bot_ins, t0 + Duration::from_millis(16));
+        st.touch_move(540.0, 1250.0, w, h, d, top_ins, bot_ins, t0 + Duration::from_millis(32));
+        st.touch_move(540.0, 1080.0, w, h, d, top_ins, bot_ins, t0 + Duration::from_millis(48));
+        st.touch_up(540.0, 1080.0, w, h, d, top_ins, bot_ins, t0 + Duration::from_millis(52));
+
+        let pos_after_drag = st.scroll_y;
+        assert!(pos_after_drag > 300.0);
+        assert!(st.scroll_vel_y > 1000.0, "expected positive fling velocity, got {}", st.scroll_vel_y);
+        assert!(st.is_scroll_animating(w, h, d, top_ins, bot_ins));
+
+        // Simulate 120Hz frames (8.33ms step) until fling settles
+        let mut t = t0 + Duration::from_millis(60);
+        for _ in 0..240 {
+            t += Duration::from_micros(8_333);
+            st.tick_scroll(t, w, h, d, top_ins, bot_ins);
+        }
+        assert!(st.scroll_y > pos_after_drag, "expected inertia to carry scroll further");
+        assert!(st.scroll_y <= max_s + 0.5, "expected scroll clamped to max_s");
+        assert!(!st.is_scroll_animating(w, h, d, top_ins, bot_ins));
+    }
+
+    #[test]
+    fn pinch_zooms_grid_columns_in_and_out() {
+        let mut st = AppState::new(LocalStore::default());
+        st.has_permission = true;
+        st.local_videos = (0..24)
+            .map(|i| VideoItem {
+                id: format!("{i}"),
+                title: format!("Clip {i}.mp4"),
+                folder: "Movies".into(),
+                path: format!("/sdcard/Movies/c{i}.mp4"),
+                content_uri: format!("content://media/{i}"),
+                size_bytes: 5_000_000,
+                duration_ms: 60_000,
+                width: 1920,
+                height: 1080,
+                is_smb: false,
+                is_dir: false,
+                is_subtitle: false,
+                smb_server_id: None,
+            })
+            .collect();
+
+        let (w, h, d, top_ins, bot_ins) = (1080.0, 2160.0, 3.0, 72.0, 48.0);
+        let t0 = Instant::now();
+        assert_eq!(st.local_grid_metrics(w, d).cols, 2);
+
+        // Pinch IN (scale < 1.0) -> more videos per row: 2 -> 3 -> 4
+        st.pinch_event(0, 1.0, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        st.pinch_event(1, 0.78, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        assert_eq!(st.local_grid_metrics(w, d).cols, 3);
+        st.pinch_event(1, 0.60, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        assert_eq!(st.local_grid_metrics(w, d).cols, 4);
+        st.pinch_event(2, 0.60, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+
+        // Pinch OUT (scale > 1.0) -> fewer videos per row: 4 -> 3 -> 2 -> 1
+        st.pinch_event(0, 1.0, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        st.pinch_event(1, 1.25, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        assert_eq!(st.local_grid_metrics(w, d).cols, 3);
+        st.pinch_event(1, 1.55, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        assert_eq!(st.local_grid_metrics(w, d).cols, 2);
+        st.pinch_event(1, 1.92, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        assert_eq!(st.local_grid_metrics(w, d).cols, 1);
+        st.pinch_event(2, 1.92, 540.0, 1000.0, w, h, d, top_ins, bot_ins, t0);
+        assert_eq!(st.store.settings.grid_columns, 1);
     }
 }

@@ -83,6 +83,107 @@ impl AspectMode {
             AspectMode::Zoom => "ZOOM",
         }
     }
+
+    pub fn to_code(self) -> &'static str {
+        match self {
+            AspectMode::Fit => "fit",
+            AspectMode::Fill => "fill",
+            AspectMode::Ratio16x9 => "16x9",
+            AspectMode::Ratio4x3 => "4x3",
+            AspectMode::Zoom => "zoom",
+        }
+    }
+
+    pub fn from_code(s: &str) -> AspectMode {
+        match s {
+            "fill" => AspectMode::Fill,
+            "16x9" => AspectMode::Ratio16x9,
+            "4x3" => AspectMode::Ratio4x3,
+            "zoom" => AspectMode::Zoom,
+            _ => AspectMode::Fit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Av1Profile {
+    MaxFps,
+    Balanced,
+    Eco,
+}
+
+impl Av1Profile {
+    pub fn next(self) -> Av1Profile {
+        match self {
+            Av1Profile::MaxFps => Av1Profile::Balanced,
+            Av1Profile::Balanced => Av1Profile::Eco,
+            Av1Profile::Eco => Av1Profile::MaxFps,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Av1Profile::MaxFps => "MAX FPS (7T)",
+            Av1Profile::Balanced => "BALANCED (5T)",
+            Av1Profile::Eco => "ECO (4T)",
+        }
+    }
+
+    pub fn to_code(self) -> &'static str {
+        match self {
+            Av1Profile::MaxFps => "max",
+            Av1Profile::Balanced => "balanced",
+            Av1Profile::Eco => "eco",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Av1Profile {
+        match s {
+            "balanced" => Av1Profile::Balanced,
+            "eco" => Av1Profile::Eco,
+            _ => Av1Profile::MaxFps,
+        }
+    }
+
+    pub fn uhd_threads_delay(self) -> (i32, i32) {
+        match self {
+            Av1Profile::MaxFps => (7, 4),
+            Av1Profile::Balanced => (5, 3),
+            Av1Profile::Eco => (4, 2),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserSettings {
+    pub high_refresh_rate: bool,
+    pub default_aspect: AspectMode,
+    pub resume_enabled: bool,
+    pub auto_pip: bool,
+    pub seek_step_s: u32,
+    pub boost_speed: f32,
+    pub av1_hybrid_gpu: bool,
+    pub av1_profile: Av1Profile,
+    pub sub_scale_pct: u32,
+    /// Video list grid columns (`0` = Auto, `1..=5` = manual / pinch-selected).
+    pub grid_columns: u32,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            high_refresh_rate: true,
+            default_aspect: AspectMode::Fit,
+            resume_enabled: true,
+            auto_pip: true,
+            seek_step_s: 10,
+            boost_speed: 2.0,
+            av1_hybrid_gpu: true,
+            av1_profile: Av1Profile::MaxFps,
+            sub_scale_pct: 100,
+            grid_columns: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,6 +192,7 @@ pub struct LocalStore {
     pub resume: HashMap<String, (i64, i64)>,
     pub smb_servers: Vec<SmbServer>,
     pub streams: Vec<StreamEntry>,
+    pub settings: UserSettings,
 }
 
 impl LocalStore {
@@ -121,6 +223,35 @@ impl LocalStore {
                         url: (*url).to_string(),
                     });
                 }
+                ["cfg", k, v] => match *k {
+                    "high_hz" => s.settings.high_refresh_rate = *v != "0",
+                    "aspect" => s.settings.default_aspect = AspectMode::from_code(v),
+                    "resume" => s.settings.resume_enabled = *v != "0",
+                    "auto_pip" => s.settings.auto_pip = *v != "0",
+                    "seek_step" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            s.settings.seek_step_s = n.clamp(5, 60);
+                        }
+                    }
+                    "boost" => {
+                        if let Ok(f) = v.parse::<f32>() {
+                            s.settings.boost_speed = f.clamp(1.25, 4.0);
+                        }
+                    }
+                    "av1_gpu" => s.settings.av1_hybrid_gpu = *v != "0",
+                    "av1_prof" => s.settings.av1_profile = Av1Profile::from_code(v),
+                    "sub_scale" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            s.settings.sub_scale_pct = n.clamp(60, 200);
+                        }
+                    }
+                    "grid_cols" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            s.settings.grid_columns = n.min(5);
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -155,6 +286,17 @@ impl LocalStore {
             let c = |x: &str| x.replace(['\t', '\n', '\r'], " ");
             out.push_str(&format!("url\t{}\t{}\n", c(&st.title), c(&st.url)));
         }
+        let cfg = &self.settings;
+        out.push_str(&format!("cfg\thigh_hz\t{}\n", u8::from(cfg.high_refresh_rate)));
+        out.push_str(&format!("cfg\taspect\t{}\n", cfg.default_aspect.to_code()));
+        out.push_str(&format!("cfg\tresume\t{}\n", u8::from(cfg.resume_enabled)));
+        out.push_str(&format!("cfg\tauto_pip\t{}\n", u8::from(cfg.auto_pip)));
+        out.push_str(&format!("cfg\tseek_step\t{}\n", cfg.seek_step_s));
+        out.push_str(&format!("cfg\tboost\t{:.2}\n", cfg.boost_speed));
+        out.push_str(&format!("cfg\tav1_gpu\t{}\n", u8::from(cfg.av1_hybrid_gpu)));
+        out.push_str(&format!("cfg\tav1_prof\t{}\n", cfg.av1_profile.to_code()));
+        out.push_str(&format!("cfg\tsub_scale\t{}\n", cfg.sub_scale_pct));
+        out.push_str(&format!("cfg\tgrid_cols\t{}\n", cfg.grid_columns));
         out
     }
 
@@ -260,5 +402,24 @@ mod tests {
         assert_eq!(rt.streams[0].url, "https://example.com/live.m3u8");
         assert_eq!(format_time(3_665_000), "1:01:05");
         assert_eq!(format_time(125_000), "02:05");
+    }
+
+    #[test]
+    fn roundtrips_user_settings() {
+        let mut st = LocalStore::default();
+        st.settings.high_refresh_rate = false;
+        st.settings.default_aspect = AspectMode::Fill;
+        st.settings.resume_enabled = false;
+        st.settings.auto_pip = false;
+        st.settings.seek_step_s = 15;
+        st.settings.boost_speed = 2.5;
+        st.settings.av1_hybrid_gpu = false;
+        st.settings.av1_profile = Av1Profile::Eco;
+        st.settings.sub_scale_pct = 130;
+        st.settings.grid_columns = 3;
+
+        let rt = LocalStore::from_text(&st.to_text());
+        assert_eq!(rt.settings, st.settings);
+        assert_eq!(rt.settings.av1_profile.uhd_threads_delay(), (4, 2));
     }
 }

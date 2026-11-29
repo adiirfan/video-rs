@@ -185,11 +185,17 @@ impl Av1Decoder {
     /// - `<= 1080p`: `n_threads = 4`, `max_frame_delay = 2`.
     /// - `hybrid_mode = 1` for `>= 1080p`: offloads non-ref CDEF + LR to GLES 3.0 Fused Shader.
     /// - `apply_grain = 0`: skips CPU film grain (synthesized in GLES fragment shader instead).
-    pub fn open(width: u32, height: u32) -> Result<Self, String> {
+    pub fn open(
+        width: u32,
+        height: u32,
+        allow_hybrid_gpu: bool,
+        uhd_threads: i32,
+        uhd_delay: i32,
+    ) -> Result<Self, String> {
         let is_uhd = width >= 2560 || height >= 1440;
-        let hybrid_enabled = width >= 1920 || height >= 1080;
-        let n_threads = if is_uhd { 7 } else { 4 };
-        let max_frame_delay = if is_uhd { 4 } else { 2 };
+        let hybrid_enabled = allow_hybrid_gpu && (width >= 1920 || height >= 1080);
+        let n_threads = if is_uhd { uhd_threads.clamp(2, 8) } else { uhd_threads.min(4).max(2) };
+        let max_frame_delay = if is_uhd { uhd_delay.clamp(1, 6) } else { uhd_delay.min(2).max(1) };
 
         hybrid_gpu::set_hybrid_mode(u8::from(hybrid_enabled));
 

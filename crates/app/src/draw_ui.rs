@@ -3,7 +3,7 @@
 //! chapter ticks, VLC gesture HUD, and slide-over Tracks/Subtitles/Chapters/Quality drawer.
 
 use video_core::model::{AspectMode, format_size, format_time};
-use video_core::ui::{AppState, BrowserTab, DrawerTab, Screen};
+use video_core::ui::{AppState, BrowserTab, DrawerTab, Screen, SettingRow};
 use video_draw::batch::Batch;
 use video_draw::{Rect, Rgba};
 use video_platform::fonts::Weight;
@@ -142,71 +142,123 @@ fn draw_browser<F>(
                     let tw = r.measure(msg, em, content_w - 32.0 * d, Weight::Regular);
                     r.text(gl, batch, msg, content_x + (content_w - tw) * 0.5, list_top + 60.0 * d, em, content_w - 32.0 * d, quiet, Weight::Regular);
                 } else {
-                    let cols = if content_w / d >= 560.0 { 3 } else { 2 };
-                    let pad = 12.0 * d;
-                    let gap = 10.0 * d;
-                    let card_w = (content_w - 2.0 * pad - (cols - 1) as f32 * gap) / cols as f32;
-                    let thumb_h = card_w * 0.5625;
-                    let card_h = thumb_h + 52.0 * d;
+                    let gm = state.local_grid_metrics(content_w, d);
+                    let cols = gm.cols;
+                    let pad = gm.pad;
+                    let gap = gm.gap;
+                    let card_w = gm.card_w;
+                    let thumb_h = gm.thumb_h;
+                    let card_h = gm.card_h;
+                    let pscale = state.pinch_visual_scale;
 
                     for (idx, v) in list.iter().enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
-                        let cx = content_x + pad + col as f32 * (card_w + gap);
-                        let cy = list_top + row as f32 * (card_h + gap) - state.scroll_y;
-                        if cy + card_h < content_top || cy > content_bot {
+                        let base_cx = content_x + pad + col as f32 * (card_w + gap);
+                        let base_cy = list_top + row as f32 * (card_h + gap) - state.scroll_y;
+                        if base_cy + card_h < content_top || base_cy > content_bot {
                             continue;
                         }
-                        batch.rect(Rect::new(cx, cy, card_w, card_h), Rgba::hex(CARD_BG), 3.0 * d);
-                        batch.outline(Rect::new(cx, cy, card_w, card_h), Rgba::hex(ROW_LINE), 3.0 * d, 1.0 * d);
+                        let dw = card_w * pscale;
+                        let dh = card_h * pscale;
+                        let dth = thumb_h * pscale;
+                        let cx = base_cx + (card_w - dw) * 0.5;
+                        let cy = base_cy + (card_h - dh) * 0.5;
+
+                        batch.rect(Rect::new(cx, cy, dw, dh), Rgba::hex(CARD_BG), 3.0 * d);
+                        batch.outline(Rect::new(cx, cy, dw, dh), Rgba::hex(ROW_LINE), 3.0 * d, 1.0 * d);
 
                         // Thumbnail
-                        let thumb_rect = Rect::new(cx, cy, card_w, thumb_h);
+                        let thumb_rect = Rect::new(cx, cy, dw, dth);
                         let key = if !v.path.is_empty() { &v.path } else { &v.content_uri };
                         if let Some(uv) = r.icon_uv(key) {
                             batch.image(thumb_rect, uv, 2.0 * d, 1.0);
                         } else {
                             batch.rect(thumb_rect, Rgba::hex(0x0B141A), 2.0 * d);
-                            draw_play_triangle(batch, cx + card_w * 0.5, cy + thumb_h * 0.5, 11.0 * d, accent.with_alpha(0.75));
+                            let tri = if cols >= 4 { 7.5 * d } else if cols == 3 { 9.0 * d } else { 11.0 * d };
+                            draw_play_triangle(batch, cx + dw * 0.5, cy + dth * 0.5, tri, accent.with_alpha(0.75));
                             fetch_thumb(key);
                         }
 
                         // Duration pill (bottom-right of thumbnail)
                         if v.duration_ms > 0 {
                             let dur = format_time(v.duration_ms);
-                            let em_d = 10.5 * d;
-                            let dw = r.measure(&dur, em_d, 64.0 * d, Weight::Medium);
-                            let pw = dw + 10.0 * d;
-                            let ph = 18.0 * d;
-                            let px = cx + card_w - pw - 5.0 * d;
-                            let py = cy + thumb_h - ph - 5.0 * d;
+                            let em_d = if cols >= 4 { 8.5 * d } else if cols == 3 { 9.5 * d } else { 10.5 * d };
+                            let hpad = if cols >= 4 { 3.5 * d } else { 5.0 * d };
+                            let dw_t = r.measure(&dur, em_d, dw - 8.0 * d, Weight::Medium);
+                            let pw = dw_t + hpad * 2.0;
+                            let ph = if cols >= 4 { 14.0 * d } else if cols == 3 { 16.0 * d } else { 18.0 * d };
+                            let inset = if cols >= 4 { 3.0 * d } else { 5.0 * d };
+                            let px = cx + dw - pw - inset;
+                            let py = cy + dth - ph - inset;
                             batch.rect(Rect::new(px, py, pw, ph), Rgba::hex(BLACK).with_alpha(0.78), 2.0 * d);
-                            r.text(gl, batch, &dur, px + 5.0 * d, py + ph * 0.5 + r.ascent(em_d) * 0.5 - 0.5 * d, em_d, dw + 2.0, white, Weight::Medium);
+                            r.text(gl, batch, &dur, px + hpad, py + ph * 0.5 + r.ascent(em_d) * 0.5 - 0.5 * d, em_d, dw_t + 2.0, white, Weight::Medium);
                         }
 
-                        // Resolution tag (top-left of thumbnail)
-                        let res = v.resolution_tag();
-                        if !res.is_empty() {
-                            let em_r = 9.5 * d;
-                            let rw = r.measure(&res, em_r, 48.0 * d, Weight::Bold);
-                            let pw = rw + 8.0 * d;
-                            let ph = 16.0 * d;
-                            batch.rect(Rect::new(cx + 5.0 * d, cy + 5.0 * d, pw, ph), accent.with_alpha(0.88), 2.0 * d);
-                            r.text(gl, batch, &res, cx + 9.0 * d, cy + 5.0 * d + ph * 0.5 + r.ascent(em_r) * 0.5 - 0.5 * d, em_r, rw + 2.0, Rgba::hex(BLACK), Weight::Bold);
+                        // Resolution tag (top-left of thumbnail; keep ultra-dense 4+/row thumbnails uncluttered)
+                        if cols <= 3 {
+                            let res = v.resolution_tag();
+                            if !res.is_empty() {
+                                let em_r = if cols == 3 { 8.5 * d } else { 9.5 * d };
+                                let rw = r.measure(&res, em_r, 48.0 * d, Weight::Bold);
+                                let pw = rw + (if cols == 3 { 6.0 * d } else { 8.0 * d });
+                                let ph = if cols == 3 { 14.0 * d } else { 16.0 * d };
+                                let inset = if cols == 3 { 4.0 * d } else { 5.0 * d };
+                                batch.rect(Rect::new(cx + inset, cy + inset, pw, ph), accent.with_alpha(0.88), 2.0 * d);
+                                r.text(
+                                    gl,
+                                    batch,
+                                    &res,
+                                    cx + inset + (pw - rw) * 0.5,
+                                    cy + inset + ph * 0.5 + r.ascent(em_r) * 0.5 - 0.5 * d,
+                                    em_r,
+                                    rw + 2.0,
+                                    Rgba::hex(BLACK),
+                                    Weight::Bold,
+                                );
+                            }
                         }
 
                         // Holo Blue resume progress bar along thumbnail bottom
                         if let Some(frac) = state.store.resume_fraction(key) {
-                            batch.rect(Rect::new(cx, cy + thumb_h - 3.0 * d, card_w, 3.0 * d), Rgba::hex(0x222222), 0.0);
-                            batch.rect(Rect::new(cx, cy + thumb_h - 3.0 * d, card_w * frac, 3.0 * d), accent, 0.0);
+                            let bh = if cols >= 4 { 2.5 * d } else { 3.0 * d };
+                            batch.rect(Rect::new(cx, cy + dth - bh, dw, bh), Rgba::hex(0x222222), 0.0);
+                            batch.rect(Rect::new(cx, cy + dth - bh, dw * frac, bh), accent, 0.0);
                         }
 
-                        // Title & folder/size subtitle
-                        let em_t = 13.0 * d;
-                        r.text(gl, batch, &v.title, cx + 8.0 * d, cy + thumb_h + 21.0 * d, em_t, card_w - 16.0 * d, white, Weight::Regular);
-                        let sub = format!("{} · {}", v.folder, format_size(v.size_bytes));
-                        let em_s = 10.5 * d;
-                        r.text(gl, batch, &sub, cx + 8.0 * d, cy + thumb_h + 40.0 * d, em_s, card_w - 16.0 * d, quiet, Weight::Regular);
+                        // Title & metadata adapted per column density
+                        if cols == 1 {
+                            let em_t = 15.0 * d;
+                            r.text(gl, batch, &v.title, cx + 10.0 * d, cy + dth + 23.0 * d, em_t, dw - 20.0 * d, white, Weight::Medium);
+                            let sub = format!("{} · {}", v.folder, format_size(v.size_bytes));
+                            let em_s = 11.5 * d;
+                            r.text(gl, batch, &sub, cx + 10.0 * d, cy + dth + 43.0 * d, em_s, dw - 20.0 * d, quiet, Weight::Regular);
+                        } else if cols == 2 {
+                            let em_t = 13.0 * d;
+                            r.text(gl, batch, &v.title, cx + 8.0 * d, cy + dth + 21.0 * d, em_t, dw - 16.0 * d, white, Weight::Regular);
+                            let sub = format!("{} · {}", v.folder, format_size(v.size_bytes));
+                            let em_s = 10.5 * d;
+                            r.text(gl, batch, &sub, cx + 8.0 * d, cy + dth + 40.0 * d, em_s, dw - 16.0 * d, quiet, Weight::Regular);
+                        } else if cols == 3 {
+                            let em_t = 11.5 * d;
+                            r.text(gl, batch, &v.title, cx + 6.0 * d, cy + dth + 17.0 * d, em_t, dw - 12.0 * d, white, Weight::Regular);
+                            let sub = format_size(v.size_bytes);
+                            let em_s = 9.5 * d;
+                            r.text(gl, batch, &sub, cx + 6.0 * d, cy + dth + 32.0 * d, em_s, dw - 12.0 * d, quiet, Weight::Regular);
+                        } else {
+                            let em_t = 10.5 * d;
+                            r.text(
+                                gl,
+                                batch,
+                                &v.title,
+                                cx + 5.0 * d,
+                                cy + dth + (dh - dth) * 0.5 + r.ascent(em_t) * 0.5 - 1.0 * d,
+                                em_t,
+                                dw - 10.0 * d,
+                                white,
+                                Weight::Regular,
+                            );
+                        }
                     }
                 }
 
@@ -312,6 +364,60 @@ fn draw_browser<F>(
                 r.text(gl, batch, "×", card.x + card.w - 26.0 * d, card.y + card.h * 0.5 + r.ascent(18.0 * d) * 0.5, 18.0 * d, 24.0 * d, quiet, Weight::Light);
             }
         }
+        BrowserTab::Settings => {
+            let list_top = content_top + 8.0 * d;
+            let mut ry = list_top - state.scroll_y;
+            for row in state.settings_rows() {
+                match row {
+                    SettingRow::Header(hdr) => {
+                        let rh = 34.0 * d;
+                        if ry + rh >= content_top && ry <= content_bot {
+                            let em = 11.0 * d;
+                            r.text(gl, batch, hdr, content_x + 16.0 * d, ry + 22.0 * d, em, content_w - 32.0 * d, accent, Weight::Bold);
+                            batch.rect(Rect::new(content_x + 16.0 * d, ry + rh - 1.5 * d, content_w - 32.0 * d, 1.5 * d), accent.with_alpha(0.55), 0.0);
+                        }
+                        ry += rh;
+                    }
+                    SettingRow::Item { title, subtitle, value, active, .. } => {
+                        let rh = 60.0 * d;
+                        if ry + rh >= content_top && ry <= content_bot {
+                            let card = Rect::new(content_x + 12.0 * d, ry + 3.0 * d, content_w - 24.0 * d, rh - 6.0 * d);
+                            batch.rect(card, Rgba::hex(CARD_BG), 3.0 * d);
+                            batch.rect(Rect::new(card.x, card.y + card.h - 1.0 * d, card.w, 1.0 * d), Rgba::hex(ROW_LINE), 0.0);
+
+                            // Value pill on right
+                            let em_v = 11.0 * d;
+                            let vw = r.measure(&value, em_v, 110.0 * d, Weight::Bold);
+                            let pw = (vw + 18.0 * d).max(52.0 * d);
+                            let ph = 26.0 * d;
+                            let px = card.x + card.w - pw - 10.0 * d;
+                            let py = card.y + (card.h - ph) * 0.5;
+                            let pill_col = if active { accent } else { quiet };
+                            batch.rect(Rect::new(px, py, pw, ph), pill_col.with_alpha(if active { 0.18 } else { 0.10 }), 3.0 * d);
+                            batch.outline(Rect::new(px, py, pw, ph), pill_col.with_alpha(if active { 0.9 } else { 0.45 }), 3.0 * d, 1.0 * d);
+                            r.text(gl, batch, &value, px + (pw - vw) * 0.5, py + ph * 0.5 + r.ascent(em_v) * 0.5 - 0.5 * d, em_v, vw + 4.0, pill_col, Weight::Bold);
+
+                            let text_max = (px - card.x - 22.0 * d).max(60.0 * d);
+                            r.text(gl, batch, title, card.x + 12.0 * d, card.y + 23.0 * d, 14.5 * d, text_max, white, Weight::Medium);
+                            r.text(gl, batch, subtitle, card.x + 12.0 * d, card.y + 42.0 * d, 11.0 * d, text_max, quiet, Weight::Regular);
+                        }
+                        ry += rh;
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle Holo Blue right-edge scrollbar indicator when scrollable
+    let max_s = state.max_scroll_y(w, h, d, top_ins, bot_ins);
+    if max_s > 2.0 {
+        let track_top = content_top + 6.0 * d;
+        let track_h = (content_bot - track_top - 6.0 * d).max(24.0 * d);
+        let frac = (state.scroll_y / max_s).clamp(0.0, 1.0);
+        let thumb_h = (track_h * (track_h / (track_h + max_s))).clamp(28.0 * d, track_h * 0.5);
+        let thumb_y = track_top + frac * (track_h - thumb_h);
+        let alpha = if state.is_scroll_animating(w, h, d, top_ins, bot_ins) { 0.78 } else { 0.25 };
+        batch.rect(Rect::new(w - 4.0 * d, thumb_y, 2.5 * d, thumb_h), accent.with_alpha(alpha), 1.5 * d);
     }
 
     // 2. Top Holo Action Bar
@@ -324,6 +430,7 @@ fn draw_browser<F>(
             None => "LAN / SMB".to_string(),
         },
         BrowserTab::Network => "HLS & Streams".to_string(),
+        BrowserTab::Settings => "Settings".to_string(),
     };
     let em_h = 19.0 * d;
     r.text(gl, batch, &title, content_x + 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_h) * 0.5 - 1.0 * d, em_h, content_w - 140.0 * d, white, Weight::Light);
@@ -332,13 +439,19 @@ fn draw_browser<F>(
         BrowserTab::Local => "REFRESH",
         BrowserTab::Lan => "+ SERVER",
         BrowserTab::Network => "+ URL",
+        BrowserTab::Settings => "RESET",
     };
     let em_a = 11.5 * d;
     let aw = r.measure(act_lbl, em_a, 100.0 * d, Weight::Bold);
     r.text(gl, batch, act_lbl, w - aw - 16.0 * d, top_ins + header_h * 0.5 + r.ascent(em_a) * 0.5, em_a, aw + 4.0, accent, Weight::Bold);
 
     // 3. Responsive Navigation: Left Sidebar (unfolded/wide) OR Bottom Holo Bar (portrait)
-    let tabs = [(BrowserTab::Local, "LOCAL"), (BrowserTab::Lan, "LAN / SMB"), (BrowserTab::Network, "HLS / NET")];
+    let tabs = [
+        (BrowserTab::Local, "LOCAL"),
+        (BrowserTab::Lan, "LAN"),
+        (BrowserTab::Network, "HLS"),
+        (BrowserTab::Settings, "SETTINGS"),
+    ];
     if wide {
         batch.rect(Rect::new(0.0, top_ins + header_h, nav_w, h - top_ins - header_h), Rgba::hex(0x090909), 0.0);
         batch.rect(Rect::new(nav_w - 1.0 * d, top_ins + header_h, 1.0 * d, h), Rgba::hex(DIVIDER), 0.0);
@@ -356,14 +469,14 @@ fn draw_browser<F>(
         let by = h - bot_ins - bottom_h;
         batch.rect(Rect::new(0.0, by, w, bottom_h + bot_ins), Rgba::hex(BAR_BG), 0.0);
         batch.rect(Rect::new(0.0, by, w, 1.0 * d), Rgba::hex(DIVIDER), 0.0);
-        let sw = w / 3.0;
+        let sw = w / 4.0;
         for (i, (t, lbl)) in tabs.iter().enumerate() {
             let active = state.tab == *t;
             let tx = i as f32 * sw;
             if active {
-                batch.rect(Rect::new(tx + 12.0 * d, by, sw - 24.0 * d, 2.5 * d), accent, 0.0);
+                batch.rect(Rect::new(tx + 10.0 * d, by, sw - 20.0 * d, 2.5 * d), accent, 0.0);
             }
-            let em = 12.0 * d;
+            let em = 11.5 * d;
             let tw = r.measure(lbl, em, sw - 8.0 * d, Weight::Bold);
             r.text(gl, batch, lbl, tx + (sw - tw) * 0.5, by + bottom_h * 0.5 + r.ascent(em) * 0.5, em, sw - 8.0 * d, if active { accent } else { quiet }, Weight::Bold);
         }
