@@ -6,7 +6,7 @@ A lightweight, Dark Holo (Android 4) Android video player built in **Rust** with
 
 - **Dark Holo GPU UI** (`crates/draw`, `crates/platform`, `crates/app`): single-draw-call OpenGL ES 3.0 renderer with responsive sidebar layout on wide/unfolded screens (`>= 600dp`) and portrait bottom tabs (`LOCAL`, `LAN / SMB`, `HLS / NET`).
 - **Zero-Copy Hardware Playback**: Android `MediaPlayer` -> `SurfaceTexture` -> `GL_TEXTURE_EXTERNAL_OES` shader with strict frame-driven rendering and adaptive 1 Hz sync.
-- **Pure-Rust Anime Fansub ASS/SSA Engine** (`crates/core/src/ass.rs`, `crates/app/src/draw_ass.rs`): supports `.ass`/`.ssa`/`.srt`/`.vtt` including `\pos`, `\move`, `\an`, `\fn`, `\fs`, `\frz`, `\fscx`/`\fscy`, `\bord`, `\shad`, `\c`/`\1c`/`\2c`/`\3c`/`\4c`, `\alpha`, `\fad`/`\fade`, `\k`/`\kf` karaoke sweeps, `\clip`, and embedded MKV `.ttf`/`.otf` fonts via a pure-Rust Matroska EBML demuxer (`crates/core/src/mkv.rs`).
+- **Pure-Rust Anime Fansub ASS/SSA Engine** ([holo-player](https://github.com/adiirfan/holo-player) `holo-media`: `ass.rs`, `ass_render.rs`): supports `.ass`/`.ssa`/`.srt`/`.vtt` including `\pos`, `\move`, `\an`, `\fn`, `\fs`, `\frz`, `\fscx`/`\fscy`, `\bord`, `\shad`, `\c`/`\1c`/`\2c`/`\3c`/`\4c`, `\alpha`, `\fad`/`\fade`, `\k`/`\kf` karaoke sweeps, `\clip`, and embedded MKV `.ttf`/`.otf` fonts via a pure-Rust Matroska EBML demuxer (holo-player `holo-media`: `mkv.rs`).
 - **Local + LAN/SMB2–3 + Network HLS (`.m3u8`)**:
   - **Local**: `MediaStore.Video` library with folder chips, 16:9 thumbnails, resolution/duration badges, resume bars, and `ACTION_VIEW` intent support.
   - **LAN / SMB**: Pure-Rust SMB2/3 client with NTLMv2 auth and an embedded `127.0.0.1` HTTP Range-request proxy (`206 Partial Content`) for instant streaming and seeking.

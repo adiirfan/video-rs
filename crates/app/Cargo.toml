@@ -19,4 +19,5 @@ jni = "0.22"
 log = "0.4"
 android_logger = "0.15"
 libc = "0.2"
-rav1d = { path = "../../third_party/rav1d" }
+holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
+holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }

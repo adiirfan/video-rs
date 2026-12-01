@@ -7,6 +7,7 @@ version.workspace = true
 video-draw = { path = "../draw" }
 
 [target.'cfg(target_os = "android")'.dependencies]
+holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
 ndk-sys = "0.6"
 khronos-egl = { version = "6", features = ["static", "no-pkg-config"] }
 glow = "0.18"

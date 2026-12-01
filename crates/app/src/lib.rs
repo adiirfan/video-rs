@@ -3,8 +3,8 @@
 //! pure-Rust anime ASS typesetting (`draw_ass.rs`) and single-draw-call Dark Holo UI (`draw_ui.rs`).
 #![cfg(target_os = "android")]
 
-mod av1_dec;
-mod draw_ass;
+use holo_av1 as av1_dec;
+use holo_media::ass_render as draw_ass;
 mod draw_ui;
 mod vault_bridge;
 
