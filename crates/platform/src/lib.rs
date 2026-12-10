@@ -10,4 +10,4 @@ pub mod holo;
 #[cfg(target_os = "android")]
 pub mod render;
 #[cfg(target_os = "android")]
-pub use holo_video_gl::video_pass;
+pub use holo_video_gl::{anime4k, smooth, spatial, video_pass};

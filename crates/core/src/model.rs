@@ -221,6 +221,111 @@ impl Av1Profile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpscalerMode {
+    Off,
+    Anime4k,
+    Gsr,
+    Fsr,
+    Nis,
+}
+
+impl UpscalerMode {
+    pub fn next(self) -> UpscalerMode {
+        match self {
+            UpscalerMode::Off => UpscalerMode::Anime4k,
+            UpscalerMode::Anime4k => UpscalerMode::Gsr,
+            UpscalerMode::Gsr => UpscalerMode::Fsr,
+            UpscalerMode::Fsr => UpscalerMode::Nis,
+            UpscalerMode::Nis => UpscalerMode::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UpscalerMode::Off => "OFF",
+            UpscalerMode::Anime4k => "ANIME4K",
+            UpscalerMode::Gsr => "GSR 1",
+            UpscalerMode::Fsr => "FSR 1",
+            UpscalerMode::Nis => "NIS",
+        }
+    }
+
+    pub fn to_code(self) -> &'static str {
+        match self {
+            UpscalerMode::Off => "off",
+            UpscalerMode::Anime4k => "anime4k",
+            UpscalerMode::Gsr => "gsr",
+            UpscalerMode::Fsr => "fsr",
+            UpscalerMode::Nis => "nis",
+        }
+    }
+
+    pub fn from_code(s: &str) -> UpscalerMode {
+        match s {
+            "anime4k" => UpscalerMode::Anime4k,
+            "gsr" => UpscalerMode::Gsr,
+            "fsr" => UpscalerMode::Fsr,
+            "nis" => UpscalerMode::Nis,
+            _ => UpscalerMode::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmoothMode {
+    Off,
+    X2,
+    X3,
+    Auto,
+}
+
+impl SmoothMode {
+    pub fn next(self) -> SmoothMode {
+        match self {
+            SmoothMode::Off => SmoothMode::X2,
+            SmoothMode::X2 => SmoothMode::X3,
+            SmoothMode::X3 => SmoothMode::Auto,
+            SmoothMode::Auto => SmoothMode::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SmoothMode::Off => "OFF",
+            SmoothMode::X2 => "2×",
+            SmoothMode::X3 => "3×",
+            SmoothMode::Auto => "AUTO",
+        }
+    }
+
+    pub fn to_code(self) -> &'static str {
+        match self {
+            SmoothMode::Off => "off",
+            SmoothMode::X2 => "2x",
+            SmoothMode::X3 => "3x",
+            SmoothMode::Auto => "auto",
+        }
+    }
+
+    pub fn from_code(s: &str) -> SmoothMode {
+        match s {
+            "2x" => SmoothMode::X2,
+            "3x" => SmoothMode::X3,
+            "auto" => SmoothMode::Auto,
+            _ => SmoothMode::Off,
+        }
+    }
+
+    pub fn rate(self) -> u32 {
+        match self {
+            SmoothMode::X2 => 2,
+            SmoothMode::X3 => 3,
+            SmoothMode::Off | SmoothMode::Auto => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserSettings {
     pub high_refresh_rate: bool,
@@ -231,6 +336,8 @@ pub struct UserSettings {
     pub boost_speed: f32,
     pub av1_hybrid_gpu: bool,
     pub av1_profile: Av1Profile,
+    pub upscaler: UpscalerMode,
+    pub smooth_motion: SmoothMode,
     pub sub_scale_pct: u32,
     /// Video list grid columns (`0` = Auto, `1..=5` = manual / pinch-selected).
     pub grid_columns: u32,
@@ -248,6 +355,8 @@ impl Default for UserSettings {
             boost_speed: 2.0,
             av1_hybrid_gpu: true,
             av1_profile: Av1Profile::MaxFps,
+            upscaler: UpscalerMode::Off,
+            smooth_motion: SmoothMode::Off,
             sub_scale_pct: 100,
             grid_columns: 0,
             repeat_mode: RepeatMode::Off,
@@ -331,6 +440,8 @@ impl LocalStore {
                     }
                     "av1_gpu" => s.settings.av1_hybrid_gpu = *v != "0",
                     "av1_prof" => s.settings.av1_profile = Av1Profile::from_code(v),
+                    "upscaler" => s.settings.upscaler = UpscalerMode::from_code(v),
+                    "smooth" => s.settings.smooth_motion = SmoothMode::from_code(v),
                     "sub_scale" => {
                         if let Ok(n) = v.parse::<u32>() {
                             s.settings.sub_scale_pct = n.clamp(60, 200);
@@ -405,6 +516,8 @@ impl LocalStore {
         out.push_str(&format!("cfg\tboost\t{:.2}\n", cfg.boost_speed));
         out.push_str(&format!("cfg\tav1_gpu\t{}\n", u8::from(cfg.av1_hybrid_gpu)));
         out.push_str(&format!("cfg\tav1_prof\t{}\n", cfg.av1_profile.to_code()));
+        out.push_str(&format!("cfg\tupscaler\t{}\n", cfg.upscaler.to_code()));
+        out.push_str(&format!("cfg\tsmooth\t{}\n", cfg.smooth_motion.to_code()));
         out.push_str(&format!("cfg\tsub_scale\t{}\n", cfg.sub_scale_pct));
         out.push_str(&format!("cfg\tgrid_cols\t{}\n", cfg.grid_columns));
         out.push_str(&format!("cfg\trepeat\t{}\n", cfg.repeat_mode.to_code()));
@@ -570,6 +683,8 @@ mod tests {
         st.settings.boost_speed = 2.5;
         st.settings.av1_hybrid_gpu = false;
         st.settings.av1_profile = Av1Profile::Eco;
+        st.settings.upscaler = UpscalerMode::Anime4k;
+        st.settings.smooth_motion = SmoothMode::X2;
         st.settings.sub_scale_pct = 130;
         st.settings.grid_columns = 3;
 

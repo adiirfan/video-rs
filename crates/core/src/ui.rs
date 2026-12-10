@@ -552,6 +552,20 @@ impl AppState {
                 value: cfg.av1_profile.label().into(),
                 active: true,
             },
+            SettingRow::Item {
+                id: "upscaler",
+                title: "GPU Upscaler",
+                subtitle: "Enlarge low-res video (Anime4K / GSR / FSR / NIS)",
+                value: cfg.upscaler.label().into(),
+                active: cfg.upscaler != crate::model::UpscalerMode::Off,
+            },
+            SettingRow::Item {
+                id: "smooth",
+                title: "Smooth Motion",
+                subtitle: "GPU frame interpolation (needs OpenGL ES 3.1)",
+                value: cfg.smooth_motion.label().into(),
+                active: cfg.smooth_motion != crate::model::SmoothMode::Off,
+            },
             SettingRow::Header("SUBTITLES & LIBRARY"),
             SettingRow::Item {
                 id: "grid_cols",
@@ -582,7 +596,7 @@ impl AppState {
             SettingRow::Item {
                 id: "updates",
                 title: "Check for updates",
-                subtitle: "Holo Video v0.3.2 · adiirfan/video-rs (GitHub Releases)",
+                subtitle: "Holo Video v0.3.3 · adiirfan/video-rs (GitHub Releases)",
                 value: if self.update_badge.is_empty() {
                     "CHECK".into()
                 } else {
@@ -592,7 +606,7 @@ impl AppState {
             },
             SettingRow::Item {
                 id: "about",
-                title: "Holo Video v0.3.2",
+                title: "Holo Video v0.3.3",
                 subtitle: "Pure-Rust OpenGL ES 3.0 · rav1d Hybrid GPU CDEF",
                 value: "RUST".into(),
                 active: true,
@@ -1679,6 +1693,16 @@ impl AppState {
                             cfg.av1_profile = cfg.av1_profile.next();
                             Some(format!("AV1 profile: {}", cfg.av1_profile.label()))
                         }
+                        "upscaler" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.upscaler = cfg.upscaler.next();
+                            Some(format!("Upscaler: {}", cfg.upscaler.label()))
+                        }
+                        "smooth" => {
+                            let cfg = &mut self.store.settings;
+                            cfg.smooth_motion = cfg.smooth_motion.next();
+                            Some(format!("Smooth motion: {}", cfg.smooth_motion.label()))
+                        }
                         "grid_cols" => {
                             let cfg = &mut self.store.settings;
                             cfg.grid_columns = match cfg.grid_columns {
@@ -1713,7 +1737,7 @@ impl AppState {
                             cmds.push(AppCmd::CheckForUpdates);
                             None
                         }
-                        "about" => Some("Holo Video v0.3.2 · Pure-Rust GPU Player".into()),
+                        "about" => Some("Holo Video v0.3.3 · Pure-Rust GPU Player".into()),
                         _ => None,
                     };
                     if let Some(m) = msg {

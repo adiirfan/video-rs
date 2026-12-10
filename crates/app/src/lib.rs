@@ -21,12 +21,15 @@ use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
 use video_core::ass::SubtitleDoc;
 use video_core::hls::{self, HlsVariant};
 use video_core::mkv::{self, MkvMetadata};
-use video_core::model::{LocalStore, PlaylistEntry, SmbServer, VideoItem};
+use video_core::model::{LocalStore, PlaylistEntry, SmbServer, SmoothMode, UpscalerMode, VideoItem};
 use video_core::smb;
 use video_core::ui::{AppCmd, AppState, AudioTrackEntry, BrowserTab, Screen, SubTrackEntry};
 use video_draw::batch::Batch;
+use video_platform::anime4k::{Anime4k, Source};
 use video_platform::gl_surface::GlSurface;
 use video_platform::render::{Renderer, RendererConfig};
+use video_platform::smooth::Smooth;
+use video_platform::spatial::{Spatial, SpatialKind};
 use video_platform::video_pass::VideoPass;
 use ndk_sys::ANativeWindow;
 
@@ -219,6 +222,13 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
     let mut gfx: Option<GlSurface> = None;
     let mut renderer: Option<Renderer> = None;
     let mut video_pass: Option<VideoPass> = None;
+    let mut anime4k: Option<Anime4k> = None;
+    let mut spatial: Option<Spatial> = None;
+    let mut smooth: Option<Smooth> = None;
+    let mut upscaler_failed = false;
+    let mut smooth_failed = false;
+    let mut smooth_moving = false;
+    let start_time = Instant::now();
     let mut ass_comp = AssCompositor::new();
     let mut batch = Batch::new();
 
@@ -248,7 +258,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
         let msgs: Vec<Msg> = {
             let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
-            if q.is_empty() && !dirty && !video_frame_pending && !av1_frame_pending && !fling_active {
+            if q.is_empty() && !dirty && !video_frame_pending && !av1_frame_pending && !fling_active && !smooth_moving {
                 // Strictly frame-driven when playing with OSD hidden: wake on SurfaceTexture
                 // onFrameAvailable (1:1 with decoded frames) instead of spinning at 30 Hz.
                 let wait_ms = if state.osd_visible
@@ -908,6 +918,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
                     }
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
                     let target = if !uri.is_empty() { uri } else { path.clone() };
                     call_java_play(&vm, activity.as_ref(), &target, &title, resume_ms);
                     // Background MKV + sidecar ASS/SRT probe!
@@ -922,6 +933,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
                     }
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
                     call_java_bool_arg(&vm, activity.as_ref(), "onSetSecureScreen", true);
                     let _ = vault_tx.send(VaultReq::PreparePlay { id, title });
                 }
@@ -931,6 +943,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
                     }
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
                     if is_hls {
                         state.is_buffering = true;
                         let key = state.playing_key.clone();
@@ -965,6 +978,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
                     }
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
                     match smb::register_smb_stream_url(server.clone(), path.clone()) {
                         Ok(local_url) => {
                             call_java_play(&vm, activity.as_ref(), &local_url, &title, resume_ms);
@@ -976,18 +990,25 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 }
                 AppCmd::Pause => call_java_void(&vm, activity.as_ref(), "onPausePlayer"),
                 AppCmd::Resume => call_java_void(&vm, activity.as_ref(), "onResumePlayer"),
-                AppCmd::Replay => call_java_void(&vm, activity.as_ref(), "onReplayPlayer"),
+                AppCmd::Replay => {
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
+                    call_java_void(&vm, activity.as_ref(), "onReplayPlayer");
+                }
                 AppCmd::Stop => {
                     ass_comp.clear_embedded_fonts();
                     if let Some(vp) = video_pass.as_mut() {
                         vp.clear_subtitle();
                     }
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
                     if let Some(old) = active_vault_play_handle.take() {
                         vault_bridge::close_stream_handle(old);
                     }
                     call_java_void(&vm, activity.as_ref(), "onStopPlayer");
                 }
-                AppCmd::SeekTo(ms) => call_java_long(&vm, activity.as_ref(), "onSeekTo", ms),
+                AppCmd::SeekTo(ms) => {
+                    reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
+                    call_java_long(&vm, activity.as_ref(), "onSeekTo", ms);
+                }
                 AppCmd::SetSpeed(sp) => call_java_float(&vm, activity.as_ref(), "onSetSpeed", sp),
                 AppCmd::SelectAudioTrack(idx) => call_java_int(&vm, activity.as_ref(), "onSelectAudioTrack", idx),
                 AppCmd::SelectSubTrack(opt) => {
@@ -1071,6 +1092,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         if let Some(vp) = video_pass.as_mut() {
                             vp.clear_subtitle();
                         }
+                        reset_video_effects(&mut smooth, &mut anime4k, &mut spatial, gfx.as_ref());
                         call_java_void(&vm, activity.as_ref(), "onStopPlayer");
                         state.screen = Screen::Browser;
                         state.is_playing = false;
@@ -1114,6 +1136,32 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     b.hybrid_gpu.store(cfg.av1_hybrid_gpu, std::sync::atomic::Ordering::Relaxed);
                     b.uhd_threads.store(t, std::sync::atomic::Ordering::Relaxed);
                     b.uhd_delay.store(d, std::sync::atomic::Ordering::Relaxed);
+                    upscaler_failed = false;
+                    smooth_failed = false;
+                    if cfg.upscaler != UpscalerMode::Anime4k
+                        && let Some(g) = gfx.as_ref()
+                        && let Some(a) = anime4k.as_mut()
+                    {
+                        a.clear(g.gl());
+                    }
+                    let want_spatial = spatial_kind_for(cfg.upscaler);
+                    if spatial.as_ref().map(|s| s.kind()) != want_spatial
+                        && let Some(g) = gfx.as_ref()
+                        && let Some(s) = spatial.take()
+                    {
+                        s.delete(g.gl());
+                    }
+                    if cfg.smooth_motion == SmoothMode::Off {
+                        if let Some(g) = gfx.as_ref()
+                            && let Some(s) = smooth.take()
+                        {
+                            s.delete(g.gl());
+                        }
+                        smooth_moving = false;
+                    } else if let Some(s) = smooth.as_mut() {
+                        s.rate = cfg.smooth_motion.rate();
+                        s.reset();
+                    }
                     call_java_settings(&vm, activity.as_ref(), cfg.high_refresh_rate, cfg.auto_pip);
                 }
                 AppCmd::CheckForUpdates => {
@@ -1122,8 +1170,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
             }
         }
 
-        // Render OpenGL ES 3.0 frame strictly when a new video frame or UI change arrives!
-        if (dirty || video_frame_pending || av1_frame_pending)
+        // Render OpenGL ES 3.0/3.1 frame when a new video frame, smooth-motion frame, or UI change arrives!
+        if (dirty || video_frame_pending || av1_frame_pending || smooth_moving)
             && !window.is_null()
             && let Some(g) = gfx.as_mut()
         {
@@ -1133,11 +1181,14 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
             if g.has_surface() {
                 let sz = g.size();
                 screen = (sz.0.max(0) as u32, sz.1.max(0) as u32);
+                smooth_moving = false;
                 if screen.0 > 0 && screen.1 > 0 {
+                    let mut new_oes_frame = false;
                     if video_frame_pending {
                         video_frame_pending = false;
                         if !av1_mode {
                             update_java_video_tex(&vm, activity.as_ref(), &mut st_jarray, &mut st_matrix);
+                            new_oes_frame = true;
                         }
                     }
                     if av1_frame_pending {
@@ -1189,7 +1240,120 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                             if av1_mode && vp.has_yuv() {
                                 vp.draw_yuv(g.gl(), vrect, screen);
                             } else {
-                                vp.draw_video(g.gl(), vrect, screen, &st_matrix);
+                                let now_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+                                let upscaler_mode = state.store.settings.upscaler;
+                                let smooth_mode = state.store.settings.smooth_motion;
+                                let mut drew_video = false;
+
+                                if smooth_mode != SmoothMode::Off
+                                    && !smooth_failed
+                                    && state.video_w > 0
+                                    && state.video_h > 0
+                                {
+                                    if smooth.is_none() {
+                                        match Smooth::new(g.gl()) {
+                                            Ok(s) => smooth = Some(s),
+                                            Err(e) => {
+                                                log::warn!("Smooth motion init failed: {e}");
+                                                smooth_failed = true;
+                                                state.set_toast(format!("Smooth motion unavailable: {e}"), now);
+                                            }
+                                        }
+                                    }
+                                    if let Some(sm) = smooth.as_mut() {
+                                        sm.rate = smooth_mode.rate();
+                                        if new_oes_frame
+                                            && let Err(e) = sm.push(
+                                                g.gl(),
+                                                Source::Oes(vp.oes_texture(), &st_matrix),
+                                                state.video_w,
+                                                state.video_h,
+                                                now_ms,
+                                            )
+                                        {
+                                            log::warn!("Smooth motion push failed: {e}");
+                                        }
+                                        sm.advance(g.gl(), now_ms);
+                                        if sm.has_output() {
+                                            sm.draw(g.gl(), vrect, screen, now_ms);
+                                            drew_video = true;
+                                        }
+                                        smooth_moving = state.is_playing && !state.is_buffering && sm.moving(now_ms);
+                                    }
+                                }
+
+                                if !drew_video
+                                    && upscaler_mode != UpscalerMode::Off
+                                    && !upscaler_failed
+                                    && state.video_w > 0
+                                    && state.video_h > 0
+                                {
+                                    if upscaler_mode == UpscalerMode::Anime4k {
+                                        if anime4k.is_none() {
+                                            match Anime4k::new(g.gl()) {
+                                                Ok(a) => anime4k = Some(a),
+                                                Err(e) => {
+                                                    log::warn!("Anime4K init failed: {e}");
+                                                    upscaler_failed = true;
+                                                    state.set_toast(format!("Anime4K unavailable: {e}"), now);
+                                                }
+                                            }
+                                        }
+                                        if let Some(a) = anime4k.as_mut() {
+                                            if (new_oes_frame || !a.has_output())
+                                                && let Err(e) = a.process_oes(
+                                                    g.gl(),
+                                                    vp.oes_texture(),
+                                                    &st_matrix,
+                                                    state.video_w,
+                                                    state.video_h,
+                                                )
+                                            {
+                                                log::warn!("Anime4K process failed: {e}");
+                                            }
+                                            if a.has_output() {
+                                                a.draw(g.gl(), vrect, screen);
+                                                drew_video = true;
+                                            }
+                                        }
+                                    } else if let Some(kind) = spatial_kind_for(upscaler_mode) {
+                                        if spatial.as_ref().map(|s| s.kind()) != Some(kind) {
+                                            if let Some(old) = spatial.take() {
+                                                old.delete(g.gl());
+                                            }
+                                            match Spatial::new(g.gl(), kind) {
+                                                Ok(s) => spatial = Some(s),
+                                                Err(e) => {
+                                                    log::warn!("{} init failed: {e}", kind.name());
+                                                    upscaler_failed = true;
+                                                    state.set_toast(format!("{} unavailable: {e}", kind.name()), now);
+                                                }
+                                            }
+                                        }
+                                        if let Some(sp) = spatial.as_mut() {
+                                            if (new_oes_frame || !sp.has_output() || !sp.made_for(vrect))
+                                                && let Err(e) = sp.process_oes(
+                                                    g.gl(),
+                                                    vp.oes_texture(),
+                                                    &st_matrix,
+                                                    state.video_w,
+                                                    state.video_h,
+                                                    vrect,
+                                                )
+                                            {
+                                                log::warn!("{} process failed: {e}", kind.name());
+                                            }
+                                            if sp.has_output() {
+                                                sp.draw(g.gl(), vrect, screen);
+                                                drew_video = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !drew_video {
+                                    vp.draw_video(g.gl(), vrect, screen, &st_matrix);
+                                }
                             }
                             // Composite Pure-Rust ASS/SRT anime subtitles over the exact video rect!
                             if let Some(doc) = &state.sub_doc {
@@ -1268,11 +1432,39 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         top_ins,
                         bot_ins,
                     );
-                    dirty = wants_redraw || keep_anim;
+                    dirty = wants_redraw || keep_anim || smooth_moving;
                 } else {
                     dirty = false;
                 }
             }
+        }
+    }
+}
+
+fn spatial_kind_for(mode: UpscalerMode) -> Option<SpatialKind> {
+    match mode {
+        UpscalerMode::Gsr => Some(SpatialKind::Gsr),
+        UpscalerMode::Fsr => Some(SpatialKind::Fsr),
+        UpscalerMode::Nis => Some(SpatialKind::Nis),
+        UpscalerMode::Off | UpscalerMode::Anime4k => None,
+    }
+}
+
+fn reset_video_effects(
+    smooth: &mut Option<Smooth>,
+    anime4k: &mut Option<Anime4k>,
+    spatial: &mut Option<Spatial>,
+    gfx: Option<&GlSurface>,
+) {
+    if let Some(s) = smooth.as_mut() {
+        s.reset();
+    }
+    if let Some(g) = gfx {
+        if let Some(a) = anime4k.as_mut() {
+            a.clear(g.gl());
+        }
+        if let Some(sp) = spatial.as_mut() {
+            sp.clear(g.gl());
         }
     }
 }

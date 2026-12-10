@@ -7,4 +7,4 @@ version.workspace = true
 hmac = "0.12"
 md4 = "0.10"
 md-5 = "0.10"
-holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
+holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.4.0" }

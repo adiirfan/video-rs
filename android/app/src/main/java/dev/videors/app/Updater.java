@@ -43,7 +43,7 @@ final class Updater {
 
     static String myVersion(Context c) {
         try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; }
-        catch (Exception e) { return "0.3.2"; }
+        catch (Exception e) { return "0.3.3"; }
     }
 
     static void onTap(Activity a, Listener l) {

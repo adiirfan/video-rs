@@ -45,7 +45,15 @@ impl GlSurface {
             .map_err(|e| format!("eglChooseConfig: {e}"))?
             .ok_or("no RGBA8888 ES3 config")?;
         let context = egl
-            .create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])
+            .create_context(
+                display,
+                config,
+                None,
+                &[egl::CONTEXT_MAJOR_VERSION, 3, egl::CONTEXT_MINOR_VERSION, 1, egl::NONE],
+            )
+            .or_else(|_| {
+                egl.create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])
+            })
             .map_err(|e| format!("eglCreateContext: {e}"))?;
 
         let surface = unsafe { make_surface(&egl, display, config, context, window)? };
